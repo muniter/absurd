@@ -42,6 +42,12 @@ export interface SpawnOptions {
   retryStrategy?: RetryStrategy;
   /** Delay initial execution by this many seconds. */
   delaySeconds?: number;
+  /**
+   * At-most-one execution per (queue, key) for top-level spawns -- protects
+   * the API boundary against double delivery (e.g. webhook retries).
+   * Child spawns are already deduplicated by the parent's promise key.
+   */
+  idempotencyKey?: string;
 }
 
 /**

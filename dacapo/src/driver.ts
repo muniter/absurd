@@ -132,12 +132,13 @@ export async function driveOnce(
     if (err instanceof DeterminismViolationError) {
       const payload = serializeError(err);
       try {
-        const { failedPermanently } = await db.failAttempt(
+        const { applied, failedPermanently } = await db.failAttempt(
           executionId,
           workerId,
           payload,
           false,
         );
+        if (!applied) return { type: "lost" };
         return {
           type: "failed",
           error: payload,
@@ -164,12 +165,13 @@ export async function driveOnce(
         const retryable = classifyRetryable(err, injected);
         const payload = serializeError(err);
         try {
-          const { failedPermanently } = await db.failAttempt(
+          const { applied, failedPermanently } = await db.failAttempt(
             executionId,
             workerId,
             payload,
             retryable,
           );
+          if (!applied) return { type: "lost" };
           return {
             type: "failed",
             error: payload,
@@ -208,12 +210,13 @@ export async function driveOnce(
             const retryable = classifyRetryable(err, null);
             const payload = serializeError(err);
             try {
-              const { failedPermanently } = await db.failAttempt(
+              const { applied, failedPermanently } = await db.failAttempt(
                 executionId,
                 workerId,
                 payload,
                 retryable,
               );
+              if (!applied) return { type: "lost" };
               return {
                 type: "failed",
                 error: payload,

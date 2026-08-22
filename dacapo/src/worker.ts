@@ -9,7 +9,9 @@ export interface WorkerOptions {
   workerId?: string;
   /** Claim lease in seconds; extended by checkpoints and heartbeats. */
   claimSeconds?: number;
-  /** How many executions to claim per poll. */
+  /** Maximum executions driven concurrently by start() (default 5). */
+  concurrency?: number;
+  /** How many executions to claim per poll (default: concurrency). */
   batchSize?: number;
   /** Poll interval in milliseconds when the queue is empty. */
   pollIntervalMs?: number;
@@ -27,12 +29,14 @@ export class Worker {
   readonly queue: string;
   readonly workerId: string;
   private readonly claimSeconds: number;
+  private readonly concurrency: number;
   private readonly batchSize: number;
   private readonly pollIntervalMs: number;
   private readonly onError: (err: unknown) => void;
   private running = false;
   private loop: Promise<void> | null = null;
   private wake: (() => void) | null = null;
+  private readonly inflight = new Set<Promise<void>>();
 
   private readonly db: Db;
   private readonly registry: Map<string, RegisteredTask>;
@@ -47,7 +51,8 @@ export class Worker {
     this.queue = options.queue ?? "default";
     this.workerId = options.workerId ?? `${os.hostname()}:${process.pid}`;
     this.claimSeconds = options.claimSeconds ?? 30;
-    this.batchSize = options.batchSize ?? 5;
+    this.concurrency = options.concurrency ?? 5;
+    this.batchSize = options.batchSize ?? this.concurrency;
     this.pollIntervalMs = options.pollIntervalMs ?? 250;
     this.onError =
       options.onError ?? ((err) => console.error("dacapo worker error:", err));
@@ -111,19 +116,45 @@ export class Worker {
     }
   }
 
+  /**
+   * Slot-based polling loop: claimed executions run concurrently up to
+   * `concurrency`, and a finishing execution frees its slot immediately --
+   * one slow step never blocks the worker from claiming other work.
+   */
   start(): void {
     if (this.running) return;
     this.running = true;
     this.loop = (async () => {
       while (this.running) {
-        let processed = 0;
-        try {
-          processed = await this.tick();
-        } catch (err) {
-          this.onError(err);
+        let claimed = 0;
+        const free = this.concurrency - this.inflight.size;
+        if (free > 0) {
+          try {
+            const batch = await this.db.claim(
+              this.queue,
+              this.workerId,
+              this.claimSeconds,
+              Math.min(free, this.batchSize),
+            );
+            claimed = batch.length;
+            for (const execution of batch) {
+              const task: Promise<void> = this.drive(execution)
+                .then(
+                  () => {},
+                  (err) => this.onError(err),
+                )
+                .finally(() => {
+                  this.inflight.delete(task);
+                  this.wake?.();
+                });
+              this.inflight.add(task);
+            }
+          } catch (err) {
+            this.onError(err);
+          }
         }
         if (!this.running) break;
-        if (processed === 0) {
+        if (claimed === 0) {
           await new Promise<void>((resolve) => {
             this.wake = resolve;
             const timer = setTimeout(resolve, this.pollIntervalMs);
@@ -132,6 +163,7 @@ export class Worker {
           this.wake = null;
         }
       }
+      await Promise.allSettled([...this.inflight]);
     })();
   }
 
@@ -140,6 +172,7 @@ export class Worker {
     this.wake?.();
   }
 
+  /** Stop claiming and wait for in-flight executions to finish. */
   async stop(): Promise<void> {
     this.running = false;
     this.wake?.();

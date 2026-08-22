@@ -102,6 +102,7 @@ export class Dacapo {
         maxAttempts: options.maxAttempts ?? registered?.maxAttempts,
         retryStrategy: options.retryStrategy ?? registered?.retryStrategy,
         delaySeconds: options.delaySeconds,
+        idempotencyKey: options.idempotencyKey,
       },
     );
     return { executionId: spawned.executionId };

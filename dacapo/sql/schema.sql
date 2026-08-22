@@ -95,10 +95,11 @@ create table if not exists dacapo.executions (
   run_after        timestamptz not null default dacapo.now(),
   claimed_by       text,
   claim_expires_at timestamptz,
-  parent_id        uuid references dacapo.executions (id),
+  parent_id        uuid references dacapo.executions (id) on delete cascade,
   root_id          uuid,
   result           jsonb,
   error            jsonb,
+  idempotency_key  text,
   created_at       timestamptz not null default dacapo.now(),
   updated_at       timestamptz not null default dacapo.now(),
   finished_at      timestamptz,
@@ -119,6 +120,10 @@ create index if not exists executions_parent_idx
   on dacapo.executions (parent_id)
   where parent_id is not null;
 
+create unique index if not exists executions_idempotency_idx
+  on dacapo.executions (queue, idempotency_key)
+  where idempotency_key is not null;
+
 create table if not exists dacapo.promises (
   id                 uuid primary key default dacapo.uuid_v7(),
   execution_id       uuid not null references dacapo.executions (id) on delete cascade,
@@ -130,7 +135,7 @@ create table if not exists dacapo.promises (
   error              jsonb,
   wake_at            timestamptz,     -- sleep: resolve at; event: reject (timeout) at
   event_name         text,
-  child_execution_id uuid references dacapo.executions (id),
+  child_execution_id uuid references dacapo.executions (id) on delete cascade,
   created_at         timestamptz not null default dacapo.now(),
   settled_at         timestamptz,
   constraint promises_kind_check check (kind in ('run', 'sleep', 'event', 'child')),
@@ -172,6 +177,13 @@ begin
   if p_execution_ids is null or array_length(p_execution_ids, 1) is null then
     return;
   end if;
+  -- Lock in id order before the bulk update: concurrent wakers touching
+  -- overlapping execution sets must acquire row locks in the same order or
+  -- they can deadlock (a lesson absurd encodes as its lock-ordering rule).
+  perform 1 from dacapo.executions
+    where id = any (p_execution_ids)
+    order by id
+      for update;
   update dacapo.executions
      set status = 'pending',
          run_after = dacapo.now(),
@@ -218,8 +230,17 @@ declare
   v_max double precision := coalesce((p_strategy ->> 'max_s')::double precision, 300);
   v_delay double precision;
 begin
+  v_max := greatest(v_max, 0);
   if v_kind = 'fixed' then
     v_delay := v_base;
+  elsif v_base <= 0 or v_max <= 0 then
+    v_delay := 0;
+  elsif v_factor > 1
+    and ln(v_base) + greatest(p_attempt - 1, 0) * ln(v_factor) >= ln(v_max) then
+    -- Saturate before calling power(): float8 power() raises "value out of
+    -- range" long before the least() cap could apply (absurd hit this same
+    -- overflow in retry_delay_seconds).
+    v_delay := v_max;
   else
     v_delay := v_base * power(v_factor, greatest(p_attempt - 1, 0));
   end if;
@@ -294,7 +315,43 @@ declare
   v_id uuid;
   v_root uuid;
   v_delay double precision := coalesce((p_opts ->> 'delay_s')::double precision, 0);
+  v_idempotency_key text := p_opts ->> 'idempotency_key';
 begin
+  -- Top-level idempotent spawn: at-most-one execution per (queue, key).
+  -- Race-safe via insert-on-conflict + reread, absurd-style; child spawns
+  -- are already deduplicated by the parent's promise key instead.
+  if p_parent is null and v_idempotency_key is not null then
+    insert into dacapo.executions
+      (queue, function_name, params, max_attempts, retry_strategy, run_after, idempotency_key)
+    values (
+      p_queue, p_function, p_params,
+      coalesce((p_opts ->> 'max_attempts')::int, 5),
+      coalesce(p_opts -> 'retry_strategy',
+               '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 300}'::jsonb),
+      dacapo.now() + make_interval(secs => v_delay),
+      v_idempotency_key
+    )
+    on conflict (queue, idempotency_key) where idempotency_key is not null do nothing
+    returning id into v_id;
+
+    if v_id is null then
+      select e.id into v_id from dacapo.executions e
+       where e.queue = p_queue and e.idempotency_key = v_idempotency_key;
+      if v_id is null then
+        -- The winning insert rolled back between our conflict and reread.
+        raise exception 'concurrent idempotent spawn aborted; retry'
+          using errcode = '40001';
+      end if;
+      return query select v_id, false;
+      return;
+    end if;
+
+    update dacapo.executions set root_id = v_id where id = v_id;
+    perform pg_notify('dacapo_wake', p_queue);
+    return query select v_id, true;
+    return;
+  end if;
+
   if p_parent is not null then
     if p_key is null then
       raise exception 'spawn from a parent execution requires a promise key';
@@ -357,25 +414,48 @@ declare
   v_woken uuid[];
   v_crashed record;
 begin
+  -- Sweeps are scoped to this queue (another queue's timers are its own
+  -- workers' business), bounded, and SKIP LOCKED so concurrent claimers
+  -- don't serialize on the same due rows.  Anything left over is picked up
+  -- by the next claim call.
+
   -- 1. fire due sleep timers
   with due as (
+    select p.id
+      from dacapo.promises p
+      join dacapo.executions e on e.id = p.execution_id
+     where p.kind = 'sleep' and p.status = 'pending' and p.wake_at <= v_now
+       and e.queue = p_queue
+     order by p.wake_at
+     limit 100
+       for update of p skip locked
+  ), fired as (
     update dacapo.promises p
        set status = 'resolved', value = 'null'::jsonb, settled_at = v_now
-     where p.kind = 'sleep' and p.status = 'pending' and p.wake_at <= v_now
+     where p.id in (select due.id from due)
     returning p.execution_id
   )
-  select array_agg(distinct due.execution_id) into v_woken from due;
+  select array_agg(distinct fired.execution_id) into v_woken from fired;
   perform dacapo._wake(v_woken);
 
   -- 2. reject timed-out event waits
-  with timed_out as (
+  with due as (
+    select p.id
+      from dacapo.promises p
+      join dacapo.executions e on e.id = p.execution_id
+     where p.kind = 'event' and p.status = 'pending'
+       and p.wake_at is not null and p.wake_at <= v_now
+       and e.queue = p_queue
+     order by p.wake_at
+     limit 100
+       for update of p skip locked
+  ), timed_out as (
     update dacapo.promises p
        set status = 'rejected',
            error = jsonb_build_object('name', 'EventTimeoutError',
                                       'message', 'timed out waiting for event ' || p.event_name),
            settled_at = v_now
-     where p.kind = 'event' and p.status = 'pending'
-       and p.wake_at is not null and p.wake_at <= v_now
+     where p.id in (select due.id from due)
     returning p.execution_id
   )
   select array_agg(distinct timed_out.execution_id) into v_woken from timed_out;
@@ -386,6 +466,8 @@ begin
     select e.id
       from dacapo.executions e
      where e.queue = p_queue and e.status = 'running' and e.claim_expires_at <= v_now
+     order by e.claim_expires_at
+     limit 100
        for update skip locked
   loop
     perform * from dacapo._fail_attempt(
@@ -596,15 +678,30 @@ begin
 end;
 $$ language plpgsql;
 
--- Report a failed attempt (uncaught error during replay).
-create or replace function dacapo.fail_attempt (
+-- Report a failed attempt (uncaught error during replay).  Guarded by
+-- ownership: a zombie worker whose lease was stolen must not knock a live
+-- worker's execution back to pending (applied = false tells it to abandon).
+-- The unguarded _fail_attempt is reserved for the claim sweep, which selects
+-- the expired rows itself.
+drop function if exists dacapo.fail_attempt (uuid, text, jsonb, boolean);
+create function dacapo.fail_attempt (
   p_execution uuid,
   p_worker text,
   p_error jsonb,
   p_retryable boolean default true
-) returns table (failed_permanently boolean, retry_at timestamptz) as $$
+) returns table (applied boolean, failed_permanently boolean, retry_at timestamptz) as $$
+declare
+  v_result record;
 begin
-  return query select * from dacapo._fail_attempt(p_execution, p_error, p_retryable);
+  perform 1 from dacapo.executions
+    where id = p_execution and claimed_by = p_worker and status = 'running'
+      for update;
+  if not found then
+    return query select false, false, null::timestamptz;
+    return;
+  end if;
+  select * into v_result from dacapo._fail_attempt(p_execution, p_error, p_retryable);
+  return query select true, v_result.failed_permanently, v_result.retry_at;
 end;
 $$ language plpgsql;
 

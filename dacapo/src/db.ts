@@ -44,6 +44,8 @@ function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
   if (options.retryStrategy !== undefined)
     opts.retry_strategy = options.retryStrategy;
   if (options.delaySeconds !== undefined) opts.delay_s = options.delaySeconds;
+  if (options.idempotencyKey !== undefined)
+    opts.idempotency_key = options.idempotencyKey;
   return opts;
 }
 
@@ -219,12 +221,17 @@ export class Db {
     workerId: string,
     error: ErrorPayload,
     retryable: boolean,
-  ): Promise<{ failedPermanently: boolean; retryAt: Date | null }> {
+  ): Promise<{
+    applied: boolean;
+    failedPermanently: boolean;
+    retryAt: Date | null;
+  }> {
     const { rows } = await this.client.query(
-      `select failed_permanently, retry_at from dacapo.fail_attempt($1, $2, $3::jsonb, $4)`,
+      `select applied, failed_permanently, retry_at from dacapo.fail_attempt($1, $2, $3::jsonb, $4)`,
       [executionId, workerId, toJson(error), retryable],
     );
     return {
+      applied: rows[0]?.applied ?? false,
       failedPermanently: rows[0]?.failed_permanently ?? false,
       retryAt: rows[0]?.retry_at ?? null,
     };

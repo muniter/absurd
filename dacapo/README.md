@@ -138,6 +138,13 @@ through:
 `app.cancel(id)`, `app.createWorker()` / `app.startWorker()`,
 `app.applySchema()`.
 
+Top-level spawns accept an `idempotencyKey` (at-most-one execution per
+`(queue, key)`, race-safe), protecting the API boundary against double
+delivery -- child spawns are already deduplicated by the parent's promise
+key. Workers run up to `concurrency` executions concurrently with slot-based
+claiming: one slow step never blocks the worker from picking up other work,
+and `stop()` drains in-flight executions gracefully.
+
 ## How the pieces fit
 
 **Postgres owns**: spawning (idempotent under a parent promise key), claiming
@@ -184,7 +191,11 @@ The suite covers memoization across suspension, replay determinism, the
 determinism guard, same-queue parent/child, fan-out with `ctx.all`, child
 failure propagation (caught and uncaught), event caching/broadcast/timeouts,
 retry backoff and `maxAttempts`, non-retryable errors, and crash recovery
-through claim expiry.
+through claim expiry. A hardening suite adds the sharp edges found by
+adversarial review and by mining absurd's own bug history: zombie-worker
+ownership guards, tree cleanup, queue-scoped bounded sweeps, backoff
+overflow saturation, idempotent spawn races, two-worker claim races, and
+worker head-of-line blocking.
 
 ## Status and non-goals (for now)
 

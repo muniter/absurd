@@ -1,10 +1,11 @@
-import type {
-  DurableHandle,
-  Effect,
-  JsonValue,
-  Op,
-  SpawnOptions,
-  TaskHandle,
+import {
+  CancelledError,
+  type DurableHandle,
+  type Effect,
+  type JsonValue,
+  type Op,
+  type SpawnOptions,
+  type TaskHandle,
 } from "./types.ts";
 
 /** Map a tuple of handles to the tuple of their result types. */
@@ -55,11 +56,50 @@ export class Ctx {
   readonly attempt: number;
   /** The queue this execution runs on. */
   readonly queue: string;
+  /**
+   * True once a graceful cancel has been requested for this execution
+   * (discovered via the claim or a heartbeat). Readable synchronously from
+   * long loops; the driver delivers a CancelledError at the next yield.
+   */
+  cancelRequested = false;
+  /**
+   * Aborted when cancellation is requested -- pass it to fetch, child
+   * processes, etc. inside ctx.run callbacks to stop in-flight I/O early.
+   */
+  readonly signal: AbortSignal;
 
-  constructor(executionId: string, attempt: number, queue: string) {
+  constructor(
+    executionId: string,
+    attempt: number,
+    queue: string,
+    signal?: AbortSignal,
+  ) {
     this.executionId = executionId;
     this.attempt = attempt;
     this.queue = queue;
+    this.signal = signal ?? new AbortController().signal;
+  }
+
+  /** Throw CancelledError now if a cancel is pending (for long loops). */
+  throwIfCancelled(): void {
+    if (this.cancelRequested) {
+      throw new CancelledError("cancel requested");
+    }
+  }
+
+  /**
+   * Run a critical section that must not be interrupted by cancellation:
+   * delivery of CancelledError is deferred until the body exits. This is the
+   * forward-direction shield (Temporal's `nonCancellable`); note that plain
+   * catch/finally compensation does NOT need it in dacapo.
+   */
+  *uninterruptible<T>(body: () => Generator<Effect, T, unknown>): Op<T> {
+    yield { type: "shield", on: true };
+    try {
+      return yield* body();
+    } finally {
+      yield { type: "shield", on: false };
+    }
   }
 
   /**

@@ -100,11 +100,22 @@ create table if not exists dacapo.executions (
   result           jsonb,
   error            jsonb,
   idempotency_key  text,
+  -- Graceful cancellation is a REQUEST against a live execution, not a
+  -- status flip: status stays 'running' through the compensation window so
+  -- every ownership-guarded history write keeps working.  See
+  -- docs/cancellation-design.md.
+  cancel_requested_at timestamptz,
+  cancel_reason    text,
+  -- What a parent's graceful cancel does to this child.
+  on_parent_cancel text not null default 'cascade',
   created_at       timestamptz not null default dacapo.now(),
   updated_at       timestamptz not null default dacapo.now(),
   finished_at      timestamptz,
   constraint executions_status_check check (
     status in ('pending', 'running', 'suspended', 'completed', 'failed', 'cancelled')
+  ),
+  constraint executions_on_parent_cancel_check check (
+    on_parent_cancel in ('cascade', 'detach')
   )
 );
 
@@ -182,6 +193,12 @@ declare
 begin
   select status, claimed_by into v_status, v_claimed_by
     from dacapo.executions where id = p_execution for update;
+  if found and v_status = 'cancelled' then
+    -- Killed out from under us: distinct sqlstate so the driver reports
+    -- "killed" (an operator action) rather than "lost" (a stolen claim).
+    raise exception 'execution % was cancelled', p_execution
+      using errcode = 'DC002';
+  end if;
   if not found or v_status <> 'running' or v_claimed_by is distinct from p_worker then
     raise exception 'worker % no longer holds the claim on execution %', p_worker, p_execution
       using errcode = 'DC001';
@@ -322,6 +339,24 @@ begin
     return;
   end if;
 
+  -- A failed attempt on an execution with a pending cancel finalizes to
+  -- 'cancelled' instead of retrying (or consuming attempts) -- this also
+  -- covers a worker dying mid-compensation, via the claim-expiry sweep.
+  if v_row.cancel_requested_at is not null then
+    update dacapo.executions
+       set status = 'cancelled',
+           claim_expires_at = null,
+           error = p_error,
+           finished_at = dacapo.now(),
+           updated_at = dacapo.now()
+     where id = p_execution;
+    perform dacapo._settle_child_promises(
+      p_execution, false, null,
+      jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled'));
+    return query select true, null::timestamptz;
+    return;
+  end if;
+
   if p_retryable and v_row.attempt + 1 < v_row.max_attempts then
     -- A poisoned strategy (legacy row predating spawn-time validation) must
     -- fail this execution, never wedge the caller: this runs inside claim()'s
@@ -397,13 +432,15 @@ begin
   -- are already deduplicated by the parent's promise key instead.
   if p_parent is null and v_idempotency_key is not null then
     insert into dacapo.executions
-      (queue, function_name, params, max_attempts, retry_strategy, run_after, idempotency_key)
+      (queue, function_name, params, max_attempts, retry_strategy, run_after,
+       idempotency_key, on_parent_cancel)
     values (
       p_queue, p_function, p_params,
       coalesce((p_opts ->> 'max_attempts')::int, 5),
       v_strategy,
       dacapo.now() + make_interval(secs => v_delay),
-      v_idempotency_key
+      v_idempotency_key,
+      coalesce(p_opts ->> 'on_parent_cancel', 'cascade')
     )
     on conflict (queue, idempotency_key) where idempotency_key is not null do nothing
     returning id into v_id;
@@ -445,7 +482,8 @@ begin
   end if;
 
   insert into dacapo.executions
-    (queue, function_name, params, parent_id, root_id, max_attempts, retry_strategy, run_after)
+    (queue, function_name, params, parent_id, root_id, max_attempts,
+     retry_strategy, run_after, on_parent_cancel)
   values (
     p_queue,
     p_function,
@@ -454,7 +492,8 @@ begin
     v_root,  -- fixed up below for roots
     coalesce((p_opts ->> 'max_attempts')::int, 5),
     v_strategy,
-    dacapo.now() + make_interval(secs => v_delay)
+    dacapo.now() + make_interval(secs => v_delay),
+    coalesce(p_opts ->> 'on_parent_cancel', 'cascade')
   )
   returning id into v_id;
 
@@ -474,7 +513,8 @@ $$ language plpgsql;
 -- scheduler sweep: due timers fire, timed-out event waits reject, and expired
 -- claims (crashed workers) are converted into failed attempts, all before
 -- claiming.  This keeps the system coordinator-free, like absurd.
-create or replace function dacapo.claim (
+drop function if exists dacapo.claim (text, text, double precision, int);
+create function dacapo.claim (
   p_queue text,
   p_worker text,
   p_claim_seconds double precision default 30,
@@ -484,7 +524,8 @@ create or replace function dacapo.claim (
   function_name text,
   params jsonb,
   attempt int,
-  max_attempts int
+  max_attempts int,
+  cancel_requested boolean
 ) as $$
 declare
   v_now timestamptz := dacapo.now();
@@ -576,7 +617,8 @@ begin
             limit p_batch
               for update skip locked
          )
-  returning e.id, e.function_name, e.params, e.attempt, e.max_attempts;
+  returning e.id, e.function_name, e.params, e.attempt, e.max_attempts,
+            (e.cancel_requested_at is not null);
 end;
 $$ language plpgsql;
 
@@ -713,26 +755,37 @@ returns table (key text, kind text, status text, value jsonb, error jsonb, child
    where p.execution_id = p_execution and p.key = any (p_keys);
 $$ language sql stable;
 
--- Suspend an execution that is blocked on the given promise keys.  Returns
--- false (and does not suspend) if any blocker has already settled, in which
--- case the worker should just replay.  The execution row is locked before
--- the blockers are checked; resolvers lock the promise row first and the
--- execution row second, so a concurrent resolution either lands before the
--- check (we refuse to suspend) or blocks until we commit (its conditional
--- wake then sees status = 'suspended').  No lost wakeups either way.
-create or replace function dacapo.suspend (
+-- Suspend an execution that is blocked on the given promise keys.  Refuses
+-- (suspended = false) if any blocker has already settled -- the worker just
+-- replays -- or if a cancel is pending (cancel_requested = true) -- the
+-- worker delivers CancelledError instead of parking an execution nothing
+-- would ever wake.  The execution row is locked before the blockers are
+-- checked; resolvers lock the promise row first and the execution row
+-- second, so a concurrent resolution either lands before the check (we
+-- refuse to suspend) or blocks until we commit (its conditional wake then
+-- sees status = 'suspended').  No lost wakeups either way.
+drop function if exists dacapo.suspend (uuid, text, text[]);
+create function dacapo.suspend (
   p_execution uuid,
   p_worker text,
   p_blocker_keys text[]
-) returns boolean as $$
+) returns table (suspended boolean, cancel_requested boolean) as $$
 declare
   v_status text;
   v_claimed_by text;
+  v_cancel timestamptz;
 begin
-  select status, claimed_by into v_status, v_claimed_by
-    from dacapo.executions where id = p_execution for update;
+  select e.status, e.claimed_by, e.cancel_requested_at
+    into v_status, v_claimed_by, v_cancel
+    from dacapo.executions e where e.id = p_execution for update;
   if not found or v_status <> 'running' or v_claimed_by is distinct from p_worker then
-    return false;
+    return query select false, false;
+    return;
+  end if;
+
+  if v_cancel is not null then
+    return query select false, true;
+    return;
   end if;
 
   if exists (
@@ -741,7 +794,8 @@ begin
        and p.key = any (p_blocker_keys)
        and p.status <> 'pending'
   ) then
-    return false;
+    return query select false, false;
+    return;
   end if;
 
   update dacapo.executions
@@ -750,7 +804,7 @@ begin
          claim_expires_at = null,
          updated_at = dacapo.now()
    where id = p_execution;
-  return true;
+  return query select true, false;
 end;
 $$ language plpgsql;
 
@@ -855,54 +909,197 @@ begin
 end;
 $$ language plpgsql;
 
--- Heartbeat for long-running local side effects.
-create or replace function dacapo.extend_claim (
+-- Heartbeat for long-running local side effects.  The return value doubles
+-- as the cancellation discovery channel (Temporal delivers activity
+-- cancellation on the heartbeat response for the same reason): held = the
+-- claim is still ours, cancel_requested = a graceful cancel is pending.
+drop function if exists dacapo.extend_claim (uuid, text, double precision);
+create function dacapo.extend_claim (
   p_execution uuid,
   p_worker text,
   p_claim_seconds double precision default 30
-) returns boolean as $$
+) returns table (held boolean, cancel_requested boolean) as $$
+declare
+  v_cancel timestamptz;
 begin
-  update dacapo.executions
+  update dacapo.executions e
      set claim_expires_at = dacapo.now() + make_interval(secs => p_claim_seconds),
          updated_at = dacapo.now()
-   where id = p_execution and claimed_by = p_worker and status = 'running';
-  return found;
+   where e.id = p_execution and e.claimed_by = p_worker and e.status = 'running'
+  returning e.cancel_requested_at into v_cancel;
+  if not found then
+    return query select false, false;
+  else
+    return query select true, v_cancel is not null;
+  end if;
 end;
 $$ language plpgsql;
 
--- Cancel an execution that is not currently running.  Awaiting parents see a
--- rejected child promise.
-create or replace function dacapo.cancel (p_execution uuid) returns boolean as $$
+-- Graceful cancellation: record a request against each live execution in
+-- the tree and make sure a worker will look at it.  Per target:
+--   terminal                  -> noop
+--   pending, empty history    -> finalize now (nothing to compensate)
+--   suspended                 -> wake it; a worker replays and delivers
+--   running / pending w. hist -> flag only; heartbeat or claim delivers
+-- Cascade walks parent_id top-down, pruning children spawned with
+-- on_parent_cancel = 'detach', locking rows in id order (deadlock rule).
+drop function if exists dacapo.cancel (uuid);
+create or replace function dacapo.request_cancel (
+  p_execution uuid,
+  p_cascade boolean default true,
+  p_reason text default null
+) returns table (execution_id uuid, action text) as $$
 declare
-  v_status text;
+  v_now timestamptz := dacapo.now();
+  v_row record;
 begin
-  select status into v_status from dacapo.executions where id = p_execution for update;
-  if not found or v_status not in ('pending', 'suspended') then
-    return false;
-  end if;
-  update dacapo.executions
+  for v_row in
+    with recursive tree as (
+      select e2.id from dacapo.executions e2 where e2.id = p_execution
+      union all
+      select c.id
+        from dacapo.executions c
+        join tree t on c.parent_id = t.id
+       where p_cascade and c.on_parent_cancel = 'cascade'
+    )
+    select e.id, e.status, e.queue,
+           exists (select 1 from dacapo.promises pr where pr.execution_id = e.id) as has_history
+      from dacapo.executions e
+     where e.id in (select t2.id from tree t2)
+     order by e.id
+       for update of e
+  loop
+    if v_row.status in ('completed', 'failed', 'cancelled') then
+      execution_id := v_row.id; action := 'noop'; return next;
+      continue;
+    end if;
+
+    update dacapo.executions e
+       set cancel_requested_at = coalesce(e.cancel_requested_at, v_now),
+           cancel_reason = coalesce(e.cancel_reason, p_reason),
+           updated_at = v_now
+     where e.id = v_row.id;
+
+    if v_row.status = 'pending' and not v_row.has_history then
+      -- Never ran: nothing to compensate, finalize in place.
+      update dacapo.executions e
+         set status = 'cancelled',
+             error = jsonb_build_object('name', 'CancelledError',
+                                        'message', coalesce(p_reason, 'execution was cancelled')),
+             finished_at = v_now,
+             updated_at = v_now
+       where e.id = v_row.id;
+      perform dacapo._settle_child_promises(
+        v_row.id, false, null,
+        jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled'));
+      execution_id := v_row.id; action := 'cancelled'; return next;
+    elsif v_row.status = 'suspended' then
+      update dacapo.executions e
+         set status = 'pending', run_after = v_now, updated_at = v_now
+       where e.id = v_row.id;
+      perform pg_notify('dacapo_wake', v_row.queue);
+      execution_id := v_row.id; action := 'woken'; return next;
+    else
+      execution_id := v_row.id; action := 'requested'; return next;
+    end if;
+  end loop;
+end;
+$$ language plpgsql;
+
+-- The escape hatch: immediate termination, no compensation.  The driving
+-- worker discovers DC002 at its next guarded write and abandons.  Restate's
+-- `cancel --kill`; Temporal's terminate.
+create or replace function dacapo.kill (
+  p_execution uuid,
+  p_cascade boolean default true,
+  p_reason text default null
+) returns int as $$
+declare
+  v_now timestamptz := dacapo.now();
+  v_row record;
+  v_count int := 0;
+begin
+  for v_row in
+    with recursive tree as (
+      select e2.id from dacapo.executions e2 where e2.id = p_execution
+      union all
+      select c.id
+        from dacapo.executions c
+        join tree t on c.parent_id = t.id
+       where p_cascade and c.on_parent_cancel = 'cascade'
+    )
+    select e.id, e.status
+      from dacapo.executions e
+     where e.id in (select t2.id from tree t2)
+     order by e.id
+       for update of e
+  loop
+    if v_row.status in ('completed', 'failed', 'cancelled') then
+      continue;
+    end if;
+    -- claimed_by is kept: the forensic record of who held the lease.
+    update dacapo.executions e
+       set status = 'cancelled',
+           cancel_requested_at = coalesce(e.cancel_requested_at, v_now),
+           cancel_reason = coalesce(e.cancel_reason, p_reason),
+           claim_expires_at = null,
+           error = jsonb_build_object('name', 'CancelledError',
+                                      'message', coalesce(p_reason, 'execution was killed')),
+           finished_at = v_now,
+           updated_at = v_now
+     where e.id = v_row.id;
+    perform dacapo._settle_child_promises(
+      v_row.id, false, null,
+      jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled'));
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end;
+$$ language plpgsql;
+
+-- Terminal transition after a delivered graceful cancel.  Ownership-guarded:
+-- only the worker driving the compensation may finalize.  The engine owns
+-- the outcome -- callers reach this however the generator ended (returned,
+-- rethrew CancelledError, or threw something else, recorded via p_error).
+create or replace function dacapo.finalize_cancelled (
+  p_execution uuid,
+  p_worker text,
+  p_error jsonb default null
+) returns boolean as $$
+begin
+  update dacapo.executions e
      set status = 'cancelled',
+         claim_expires_at = null,
+         error = coalesce(p_error, e.error),
          finished_at = dacapo.now(),
          updated_at = dacapo.now()
-   where id = p_execution;
+   where e.id = p_execution
+     and e.claimed_by = p_worker
+     and e.status = 'running'
+     and e.cancel_requested_at is not null;
+  if not found then
+    return false;
+  end if;
   perform dacapo._settle_child_promises(
     p_execution, false, null,
-    jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled')
-  );
+    jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled'));
   return true;
 end;
 $$ language plpgsql;
 
-create or replace function dacapo.get_execution (p_execution uuid)
+drop function if exists dacapo.get_execution (uuid);
+create function dacapo.get_execution (p_execution uuid)
 returns table (
   id uuid, queue text, function_name text, status text, attempt int,
   params jsonb, result jsonb, error jsonb,
   parent_id uuid, root_id uuid,
+  cancel_requested_at timestamptz, cancel_reason text,
   created_at timestamptz, finished_at timestamptz
 ) as $$
   select e.id, e.queue, e.function_name, e.status, e.attempt,
          e.params, e.result, e.error,
          e.parent_id, e.root_id,
+         e.cancel_requested_at, e.cancel_reason,
          e.created_at, e.finished_at
     from dacapo.executions e
    where e.id = p_execution;

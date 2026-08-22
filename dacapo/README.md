@@ -130,6 +130,10 @@ through:
 - `ctx.now()`, `ctx.random()`, `ctx.uuid()` — deterministic-by-memoization
   versions of the usual non-deterministic suspects.
 - `ctx.executionId`, `ctx.attempt`, `ctx.queue`.
+- Cancellation-aware code: `ctx.cancelRequested` (flips via heartbeat),
+  `ctx.signal` (an `AbortSignal` for in-flight I/O), `ctx.throwIfCancelled()`
+  for long loops, and `ctx.uninterruptible(fn)` for forward-critical
+  sections that must not be interrupted midway.
 
 ### Client API
 
@@ -144,6 +148,28 @@ delivery -- child spawns are already deduplicated by the parent's promise
 key. Workers run up to `concurrency` executions concurrently with slot-based
 claiming: one slow step never blocks the worker from picking up other work,
 and `stop()` drains in-flight executions gracefully.
+
+### Cancellation
+
+Two verbs, following every production engine surveyed in
+[docs/cancellation-design.md](docs/cancellation-design.md):
+
+- `app.cancel(id, { cascade, reason })` — **graceful**. Cancellation is a
+  *request* against a live execution (a `cancel_requested_at` column; status
+  stays `running`), discovered through the claim or the heartbeat and
+  delivered as a catchable `CancelledError` thrown into the generator at the
+  first effect needing new work. Compensation in plain `catch`/`finally` may
+  run `ctx.run` steps that **checkpoint normally** — no `nonCancellable`
+  wrapper, dacapo's ergonomic edge over Temporal TS. Remote effects (sleep,
+  spawn, event, await) are refused during compensation, and however the
+  generator ends the engine finalizes to `cancelled` — catching and
+  returning normally never yields `completed` (Temporal's documented
+  footgun, closed). Cascades down the tree by default; children spawned with
+  `onParentCancel: 'detach'` are exempt. Test with `isCancellation(err)` —
+  also true for an awaited child that was cancelled.
+- `app.kill(id, { cascade, reason })` — **immediate**, no compensation. The
+  driving worker discovers sqlstate `DC002` at its next history write and
+  abandons (reported as `killed`, distinct from a stolen claim's `DC001`).
 
 ## How the pieces fit
 
@@ -215,8 +241,9 @@ the order they'd matter:
 - `LISTEN/NOTIFY`-driven wakeups (the SQL already emits `dacapo_wake`
   notifications; the worker currently just polls).
 - A `race` combinator next to `all`.
-- Cancelling *running* executions (cancel currently applies to
-  pending/suspended ones) and cancellation cascading down the tree.
+- Cancellation v2: compensation that can *suspend* (needs a `cancelling`
+  status and a durable delivery-point record), leaf-first finalization,
+  preemptible runs — see docs/cancellation-design.md.
 - Vanlightly's other two function forms: this implements *stateless
   functions* only — no sessions (external signals directed at one execution
   are approximated by events, which broadcast per queue) and no actors.

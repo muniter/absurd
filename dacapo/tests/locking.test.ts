@@ -77,11 +77,11 @@ test("suspend-then-resolve: a child completing against a parking parent still wa
   // A parks the parent and holds the transaction open: the parent's row lock
   // is held, the suspension is not yet visible.
   await a.query("begin");
-  const { rows: suspended } = await a.query(
-    "select dacapo.suspend($1, 'w1', array['child-key']) as ok",
+  const { rows: suspendResult } = await a.query(
+    "select suspended from dacapo.suspend($1, 'w1', array['child-key'])",
     [parent],
   );
-  assert.equal(suspended[0].ok, true);
+  assert.equal(suspendResult[0].suspended, true);
 
   // B completes the child; its wake of the parent must block on A's lock.
   const completing = b.query(
@@ -114,7 +114,7 @@ test("resolve-then-suspend: a parent parking against a completed child refuses t
 
   // B (the parent's worker) tries to park; it must block on the parent row.
   const parking = b.query(
-    "select dacapo.suspend($1, 'w1', array['child-key']) as ok",
+    "select suspended from dacapo.suspend($1, 'w1', array['child-key'])",
     [parent],
   );
   await waitUntilBlockedOnLock(bPid);
@@ -125,6 +125,6 @@ test("resolve-then-suspend: a parent parking against a completed child refuses t
   // The resolution landed first: suspend must see the settled blocker and
   // refuse, sending the worker back to replay (the redrive path) instead of
   // parking an execution nothing will ever wake.
-  assert.equal(parked[0].ok, false);
+  assert.equal(parked[0].suspended, false);
   assert.equal((await env.app.getExecution(parent))!.status, "running");
 });

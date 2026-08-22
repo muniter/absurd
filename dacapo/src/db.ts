@@ -29,6 +29,7 @@ export interface ClaimedExecution {
   params: JsonValue;
   attempt: number;
   maxAttempts: number;
+  cancelRequested: boolean;
 }
 
 function toJson(value: unknown): string {
@@ -46,6 +47,8 @@ function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
   if (options.delaySeconds !== undefined) opts.delay_s = options.delaySeconds;
   if (options.idempotencyKey !== undefined)
     opts.idempotency_key = options.idempotencyKey;
+  if (options.onParentCancel !== undefined)
+    opts.on_parent_cancel = options.onParentCancel;
   return opts;
 }
 
@@ -56,6 +59,15 @@ function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
  */
 export function isClaimLost(err: unknown): boolean {
   return (err as { code?: unknown })?.code === "DC001";
+}
+
+/**
+ * True when an error is Postgres sqlstate DC002: the execution was killed
+ * (an operator action, not a stolen claim). The driver reports "killed" and
+ * runs no compensation -- no history write it made would be legal.
+ */
+export function isKilled(err: unknown): boolean {
+  return (err as { code?: unknown })?.code === "DC002";
 }
 
 /** Thin, typed wrapper over the dacapo.* stored functions. */
@@ -101,7 +113,7 @@ export class Db {
     batchSize: number,
   ): Promise<ClaimedExecution[]> {
     const { rows } = await this.client.query(
-      `select execution_id, function_name, params, attempt, max_attempts
+      `select execution_id, function_name, params, attempt, max_attempts, cancel_requested
          from dacapo.claim($1, $2, $3, $4)`,
       [queue, workerId, claimSeconds, batchSize],
     );
@@ -111,6 +123,7 @@ export class Db {
       params: row.params as JsonValue,
       attempt: row.attempt as number,
       maxAttempts: row.max_attempts as number,
+      cancelRequested: row.cancel_requested === true,
     }));
   }
 
@@ -213,12 +226,15 @@ export class Db {
     executionId: string,
     workerId: string,
     blockerKeys: string[],
-  ): Promise<boolean> {
+  ): Promise<{ suspended: boolean; cancelRequested: boolean }> {
     const { rows } = await this.client.query(
-      `select dacapo.suspend($1, $2, $3) as suspended`,
+      `select suspended, cancel_requested from dacapo.suspend($1, $2, $3)`,
       [executionId, workerId, blockerKeys],
     );
-    return rows[0].suspended;
+    return {
+      suspended: rows[0].suspended === true,
+      cancelRequested: rows[0].cancel_requested === true,
+    };
   }
 
   async complete(
@@ -270,12 +286,56 @@ export class Db {
     executionId: string,
     workerId: string,
     claimSeconds: number,
-  ): Promise<boolean> {
+  ): Promise<{ held: boolean; cancelRequested: boolean }> {
     const { rows } = await this.client.query(
-      `select dacapo.extend_claim($1, $2, $3) as extended`,
+      `select held, cancel_requested from dacapo.extend_claim($1, $2, $3)`,
       [executionId, workerId, claimSeconds],
     );
-    return rows[0].extended;
+    return {
+      held: rows[0]?.held === true,
+      cancelRequested: rows[0]?.cancel_requested === true,
+    };
+  }
+
+  async requestCancel(
+    executionId: string,
+    cascade: boolean,
+    reason: string | null,
+  ): Promise<Array<{ executionId: string; action: string }>> {
+    const { rows } = await this.client.query(
+      `select execution_id, action from dacapo.request_cancel($1, $2, $3)`,
+      [executionId, cascade, reason],
+    );
+    return rows
+      .filter((row: { action: string }) => row.action !== "noop")
+      .map((row: { execution_id: string; action: string }) => ({
+        executionId: row.execution_id,
+        action: row.action,
+      }));
+  }
+
+  async kill(
+    executionId: string,
+    cascade: boolean,
+    reason: string | null,
+  ): Promise<number> {
+    const { rows } = await this.client.query(
+      `select dacapo.kill($1, $2, $3) as killed`,
+      [executionId, cascade, reason],
+    );
+    return rows[0].killed;
+  }
+
+  async finalizeCancelled(
+    executionId: string,
+    workerId: string,
+    error: ErrorPayload | null,
+  ): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.finalize_cancelled($1, $2, $3::jsonb) as finalized`,
+      [executionId, workerId, error === null ? null : toJson(error)],
+    );
+    return rows[0].finalized === true;
   }
 
   async emitEvent(
@@ -316,6 +376,8 @@ export class Db {
       error: row.error ?? null,
       parentId: row.parent_id ?? null,
       rootId: row.root_id ?? null,
+      cancelRequestedAt: row.cancel_requested_at ?? null,
+      cancelReason: row.cancel_reason ?? null,
       createdAt: row.created_at,
       finishedAt: row.finished_at ?? null,
     };

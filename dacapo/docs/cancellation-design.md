@@ -1,6 +1,8 @@
 # Cancelling running executions: survey and design
 
-Status: **design, not yet implemented.** This documents how production
+Status: **v1 implemented** (see the cancellation section of the README and
+tests/cancellation.test.ts); v2 items below remain future work. This
+documents how production
 durable-execution engines handle cancellation of running executions, and the
 design dacapo should adopt. Compiled from primary sources (official docs,
 SDK source, design blogs) in Aug 2026.

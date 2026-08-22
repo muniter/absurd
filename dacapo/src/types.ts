@@ -48,6 +48,12 @@ export interface SpawnOptions {
    * Child spawns are already deduplicated by the parent's promise key.
    */
   idempotencyKey?: string;
+  /**
+   * What a parent's graceful cancel does to this child: 'cascade' (default)
+   * cancels it too; 'detach' lets it run to completion (fire-and-forget
+   * audit trails, notifications).
+   */
+  onParentCancel?: "cascade" | "detach";
 }
 
 /**
@@ -123,12 +129,19 @@ export interface AwaitEffect {
   single: boolean;
 }
 
+/** Enters/exits a ctx.uninterruptible section (defers cancel delivery). */
+export interface ShieldEffect {
+  type: "shield";
+  on: boolean;
+}
+
 export type Effect =
   | RunEffect
   | SleepEffect
   | EventEffect
   | SpawnEffect
-  | AwaitEffect;
+  | AwaitEffect
+  | ShieldEffect;
 
 /** The generator type produced by every `ctx.*` method. */
 export type Op<T> = Generator<Effect, T, unknown>;
@@ -177,6 +190,8 @@ export interface ExecutionSnapshot {
   error: ErrorPayload | null;
   parentId: string | null;
   rootId: string | null;
+  cancelRequestedAt: Date | null;
+  cancelReason: string | null;
   createdAt: Date;
   finishedAt: Date | null;
 }
@@ -221,6 +236,34 @@ export class EventTimeoutError extends DacapoError {
     super(message);
     this.name = "EventTimeoutError";
   }
+}
+
+/**
+ * Thrown into a durable function when a graceful cancel is delivered.
+ * Catchable: `catch`/`finally` may run local `ctx.run` compensation steps,
+ * which checkpoint normally. Whatever the generator does next -- return,
+ * rethrow, or throw something else -- the engine finalizes the execution to
+ * 'cancelled'.
+ */
+export class CancelledError extends DacapoError {
+  readonly retryable = false;
+
+  constructor(message = "execution was cancelled") {
+    super(message);
+    this.name = "CancelledError";
+  }
+}
+
+/**
+ * True for a delivered `CancelledError` and for a `ChildFailedError` whose
+ * cause was the child's cancellation (name mirrors Temporal's helper).
+ */
+export function isCancellation(err: unknown): boolean {
+  if (err instanceof CancelledError) return true;
+  if (err instanceof ChildFailedError) {
+    return err.errorPayload?.name === "CancelledError";
+  }
+  return false;
 }
 
 /** Thrown by client-side result helpers when an execution ends badly. */

@@ -1,11 +1,13 @@
 import { Ctx } from "./context.ts";
 import {
   isClaimLost,
+  isKilled,
   type ClaimedExecution,
   type Db,
   type PromiseRow,
 } from "./db.ts";
 import {
+  CancelledError,
   ChildFailedError,
   DeterminismViolationError,
   EventTimeoutError,
@@ -20,6 +22,8 @@ export interface DriveOptions {
   queue: string;
   workerId: string;
   claimSeconds: number;
+  /** Compensation budget after a cancel is delivered (default claimSeconds). */
+  cancelGraceSeconds?: number;
 }
 
 export type DriveOutcome =
@@ -33,6 +37,10 @@ export type DriveOutcome =
       retryable: boolean;
       permanent: boolean;
     }
+  /** A graceful cancel was delivered and the execution finalized. */
+  | { type: "cancelled" }
+  /** The execution was killed out from under us (DC002); no compensation. */
+  | { type: "killed" }
   /** Our claim was stolen (lease expired mid-flight); abandon quietly. */
   | { type: "lost" };
 
@@ -42,6 +50,9 @@ const EFFECT_KINDS = {
   event: "event",
   spawn: "child",
 } as const;
+
+/** Re-deliveries of CancelledError before we give up on compensation. */
+const MAX_CANCEL_DELIVERIES = 10;
 
 type Resume =
   | { type: "next"; value: unknown }
@@ -73,8 +84,17 @@ function rejectionToError(row: PromiseRow): Error {
 /**
  * Replay one claimed execution: run its generator from the top, fast-forward
  * through the memoized promise history, execute the first unrecorded local
- * side effect(s), and either complete, fail, or suspend on unresolved remote
- * promises.
+ * side effect(s), and either complete, fail, cancel, or suspend on
+ * unresolved remote promises.
+ *
+ * Graceful cancellation (see docs/cancellation-design.md): a pending cancel
+ * is discovered via the claim row or a heartbeat response and delivered as a
+ * CancelledError thrown into the generator at the first effect that needs
+ * NEW work -- never before the generator starts, never at a memoized step,
+ * which keeps the delivery point deterministic across replays.  After
+ * delivery, local `run` steps still execute and checkpoint (that IS the
+ * compensation); remote effects rethrow.  However the generator ends, the
+ * engine finalizes to 'cancelled'.
  */
 export async function driveOnce(
   db: Db,
@@ -84,6 +104,7 @@ export async function driveOnce(
 ): Promise<DriveOutcome> {
   const { executionId } = claimed;
   const { workerId, claimSeconds, queue } = options;
+  const graceMs = (options.cancelGraceSeconds ?? claimSeconds) * 1000;
 
   const history = await db.loadHistory(executionId);
   const labelCounts = new Map<string, number>();
@@ -95,7 +116,7 @@ export async function driveOnce(
 
   const checkRecorded = (
     key: string,
-    effect: Exclude<Effect, AwaitEffect>,
+    effect: Exclude<Effect, AwaitEffect | { type: "shield" }>,
   ): PromiseRow | undefined => {
     const row = history.get(key);
     if (row === undefined) return undefined;
@@ -111,58 +132,148 @@ export async function driveOnce(
     return row;
   };
 
-  const ctx = new Ctx(executionId, claimed.attempt, queue);
+  // --- cancellation state ---------------------------------------------------
+  const abort = new AbortController();
+  const ctx = new Ctx(executionId, claimed.attempt, queue, abort.signal);
+  let cancelPending = false;
+  let cancelDelivered = false;
+  let shielded = 0;
+  let deliveries = 0;
+  let graceDeadline: number | null = null;
+
+  const markCancelPending = (): void => {
+    if (cancelPending) return;
+    cancelPending = true;
+    ctx.cancelRequested = true;
+    abort.abort(new CancelledError());
+  };
+  if (claimed.cancelRequested) markCancelPending();
+
+  const shouldDeliver = (): boolean =>
+    cancelPending && !cancelDelivered && shielded === 0;
+
+  const deliverCancel = (): Resume => {
+    cancelDelivered = true;
+    deliveries += 1;
+    graceDeadline = Date.now() + graceMs;
+    return { type: "throw", error: new CancelledError() };
+  };
+
+  /** Post-delivery remote effect: rethrow, or null when the cap is spent. */
+  const redeliver = (): Resume | null => {
+    deliveries += 1;
+    if (deliveries > MAX_CANCEL_DELIVERIES) return null;
+    return {
+      type: "throw",
+      error: new CancelledError(
+        "remote effects (sleep/spawn/event/await) are not allowed during cancellation",
+      ),
+    };
+  };
+
   const gen = registered.handler(claimed.params as never, ctx);
 
-  // Heartbeat for the entire drive, not just individual run steps: replay,
-  // history loads, and generator-body work between yields all keep the
-  // claim alive (absurd's lesson: checkpoint-only lease extension starves).
+  // Heartbeat for the entire drive; its response doubles as the cancellation
+  // discovery channel (Temporal delivers activity cancellation the same way).
   const heartbeatMs = Math.max((claimSeconds * 1000) / 2, 500);
   const heartbeat = setInterval(() => {
-    void db.extendClaim(executionId, workerId, claimSeconds).catch(() => {});
+    void db
+      .extendClaim(executionId, workerId, claimSeconds)
+      .then(({ cancelRequested }) => {
+        if (cancelRequested) markCancelPending();
+      })
+      .catch(() => {});
   }, heartbeatMs);
   heartbeat.unref?.();
+
+  const finalizeCancelled = async (
+    error: ErrorPayload | null,
+  ): Promise<DriveOutcome> => {
+    try {
+      const finalized = await db.finalizeCancelled(
+        executionId,
+        workerId,
+        error,
+      );
+      return finalized ? { type: "cancelled" } : { type: "lost" };
+    } catch {
+      return { type: "lost" };
+    }
+  };
+
+  const reportFailedAttempt = async (
+    payload: ErrorPayload,
+    retryable: boolean,
+  ): Promise<DriveOutcome> => {
+    try {
+      const { applied, failedPermanently } = await db.failAttempt(
+        executionId,
+        workerId,
+        payload,
+        retryable,
+      );
+      if (!applied) return { type: "lost" };
+      return {
+        type: "failed",
+        error: payload,
+        retryable,
+        permanent: failedPermanently,
+      };
+    } catch {
+      return { type: "lost" };
+    }
+  };
 
   let resume: Resume = { type: "next", value: undefined };
 
   try {
     return await driveLoop();
   } catch (err) {
-    // The worker lost its claim mid-drive (detected via a DC001 ownership
-    // rejection from any history write): abandon quietly, another worker
-    // owns the execution now.
-    if (isClaimLost(err)) {
-      return { type: "lost" };
-    }
+    // The worker lost its claim mid-drive: DC001 = stolen lease, DC002 =
+    // killed by an operator.  Either way, abandon without further writes.
+    if (isClaimLost(err)) return { type: "lost" };
+    if (isKilled(err)) return { type: "killed" };
     // Driver-detected divergence (as opposed to one thrown into the
     // generator): fail the attempt permanently rather than crash the worker.
     if (err instanceof DeterminismViolationError) {
-      const payload = serializeError(err);
-      try {
-        const { applied, failedPermanently } = await db.failAttempt(
-          executionId,
-          workerId,
-          payload,
-          false,
-        );
-        if (!applied) return { type: "lost" };
-        return {
-          type: "failed",
-          error: payload,
-          retryable: false,
-          permanent: failedPermanently,
-        };
-      } catch {
-        return { type: "lost" };
-      }
+      return reportFailedAttempt(serializeError(err), false);
     }
     throw err; // infrastructure errors (e.g. lost DB) bubble to the worker
   } finally {
     clearInterval(heartbeat);
   }
 
+  /** Park on the blockers, or deliver a just-discovered cancel instead. */
+  async function suspendOrDeliver(
+    blockerKeys: string[],
+  ): Promise<DriveOutcome | null> {
+    const { suspended, cancelRequested } = await db.suspend(
+      executionId,
+      workerId,
+      blockerKeys,
+    );
+    if (suspended) return { type: "suspended" };
+    if (cancelRequested && !cancelDelivered) {
+      // Cancel landed between our last check and the park: deliver in place.
+      markCancelPending();
+      resume = deliverCancel();
+      return null;
+    }
+    return { type: "redrive" };
+  }
+
   async function driveLoop(): Promise<DriveOutcome> {
     while (true) {
+      // Compensation budget: past the grace window (or the re-delivery cap)
+      // we stop driving and finalize; the generator is abandoned.
+      if (
+        cancelDelivered &&
+        graceDeadline !== null &&
+        Date.now() > graceDeadline
+      ) {
+        return finalizeCancelled(null);
+      }
+
       const injected = resume.type === "throw" ? resume.error : null;
       let step: IteratorResult<Effect, unknown>;
       try {
@@ -171,37 +282,39 @@ export async function driveOnce(
             ? gen.next(resume.value)
             : gen.throw(resume.error);
       } catch (err) {
-        const retryable = classifyRetryable(err, injected);
-        const payload = serializeError(err);
-        try {
-          const { applied, failedPermanently } = await db.failAttempt(
-            executionId,
-            workerId,
-            payload,
-            retryable,
+        if (cancelDelivered) {
+          // The engine owns the outcome after delivery: rethrown Cancelled
+          // finalizes clean; any other error is recorded but never retried.
+          return finalizeCancelled(
+            err instanceof CancelledError ? null : serializeError(err),
           );
-          if (!applied) return { type: "lost" };
-          return {
-            type: "failed",
-            error: payload,
-            retryable,
-            permanent: failedPermanently,
-          };
-        } catch {
-          return { type: "lost" };
         }
+        if (err instanceof CancelledError && cancelPending) {
+          // ctx.throwIfCancelled() escaped uncaught: same as a delivery.
+          cancelDelivered = true;
+          return finalizeCancelled(null);
+        }
+        const retryable = classifyRetryable(err, injected);
+        return reportFailedAttempt(serializeError(err), retryable);
       }
 
       if (step.done) {
+        if (cancelDelivered) return finalizeCancelled(null);
         try {
           await db.complete(executionId, workerId, step.value);
-        } catch {
-          return { type: "lost" };
+        } catch (err) {
+          return isKilled(err) ? { type: "killed" } : { type: "lost" };
         }
         return { type: "completed", result: step.value };
       }
 
       const effect = step.value;
+
+      if (effect.type === "shield") {
+        shielded = Math.max(0, shielded + (effect.on ? 1 : -1));
+        resume = { type: "next", value: undefined };
+        continue;
+      }
 
       switch (effect.type) {
         case "run": {
@@ -212,29 +325,20 @@ export async function driveOnce(
             resume = { type: "next", value: recorded.value };
             break;
           }
+          if (shouldDeliver()) {
+            resume = deliverCancel();
+            break;
+          }
+          // Executes both before delivery and after it: post-delivery local
+          // runs ARE the compensation, and they checkpoint normally because
+          // the execution is still 'running' and the claim is still ours.
           let value: unknown;
           try {
             value = await effect.fn();
           } catch (err) {
+            if (cancelDelivered) return finalizeCancelled(serializeError(err));
             const retryable = classifyRetryable(err, null);
-            const payload = serializeError(err);
-            try {
-              const { applied, failedPermanently } = await db.failAttempt(
-                executionId,
-                workerId,
-                payload,
-                retryable,
-              );
-              if (!applied) return { type: "lost" };
-              return {
-                type: "failed",
-                error: payload,
-                retryable,
-                permanent: failedPermanently,
-              };
-            } catch {
-              return { type: "lost" };
-            }
+            return reportFailedAttempt(serializeError(err), retryable);
           }
           const stored = await db.recordRun(
             executionId,
@@ -260,6 +364,20 @@ export async function driveOnce(
         case "sleep": {
           const key = keyFor(effect.label);
           let recorded = checkRecorded(key, effect);
+          if (recorded !== undefined && recorded.status === "resolved") {
+            resume = { type: "next", value: undefined };
+            break;
+          }
+          if (shouldDeliver()) {
+            resume = deliverCancel();
+            break;
+          }
+          if (cancelDelivered) {
+            const next = redeliver();
+            if (next === null) return finalizeCancelled(null);
+            resume = next;
+            break;
+          }
           if (recorded === undefined) {
             const created = await db.createSleep(
               executionId,
@@ -278,17 +396,39 @@ export async function driveOnce(
               childExecutionId: null,
             };
             history.set(key, recorded);
+            if (recorded.status === "resolved") {
+              resume = { type: "next", value: undefined };
+              break;
+            }
           }
-          if (recorded.status === "resolved") {
-            resume = { type: "next", value: undefined };
-            break;
-          }
-          return suspendOn(db, executionId, workerId, [key]);
+          const outcome = await suspendOrDeliver([key]);
+          if (outcome !== null) return outcome;
+          break;
         }
 
         case "event": {
           const key = keyFor(effect.label);
           let recorded = checkRecorded(key, effect);
+          if (recorded !== undefined && recorded.status === "resolved") {
+            resume = { type: "next", value: recorded.value };
+            break;
+          }
+          if (recorded !== undefined && recorded.status === "rejected") {
+            // A settled rejection is memoized history: inject it, cancel or
+            // not, so replays stay deterministic.
+            resume = { type: "throw", error: rejectionToError(recorded) };
+            break;
+          }
+          if (shouldDeliver()) {
+            resume = deliverCancel();
+            break;
+          }
+          if (cancelDelivered) {
+            const next = redeliver();
+            if (next === null) return finalizeCancelled(null);
+            resume = next;
+            break;
+          }
           if (recorded === undefined) {
             const created = await db.createEventWait(
               executionId,
@@ -308,49 +448,66 @@ export async function driveOnce(
               childExecutionId: null,
             };
             history.set(key, recorded);
+            if (recorded.status === "resolved") {
+              resume = { type: "next", value: recorded.value };
+              break;
+            }
+            if (recorded.status === "rejected") {
+              resume = { type: "throw", error: rejectionToError(recorded) };
+              break;
+            }
           }
-          if (recorded.status === "resolved") {
-            resume = { type: "next", value: recorded.value };
-            break;
-          }
-          if (recorded.status === "rejected") {
-            resume = { type: "throw", error: rejectionToError(recorded) };
-            break;
-          }
-          return suspendOn(db, executionId, workerId, [key]);
+          const outcome = await suspendOrDeliver([key]);
+          if (outcome !== null) return outcome;
+          break;
         }
 
         case "spawn": {
           const key = keyFor(effect.label);
           const recorded = checkRecorded(key, effect);
-          let childExecutionId: string;
           if (recorded !== undefined) {
-            childExecutionId = recorded.childExecutionId!;
-          } else {
-            const spawned = await db.spawn(
-              effect.taskName,
-              effect.params,
-              effect.options.queue ?? queue,
-              effect.options,
-              { executionId, key, label: effect.label, worker: workerId },
-            );
-            childExecutionId = spawned.executionId;
-            history.set(key, {
-              key,
-              label: effect.label,
-              kind: "child",
-              status: "pending",
-              value: null,
-              error: null,
-              childExecutionId,
-            });
+            resume = {
+              type: "next",
+              value: {
+                kind: "dacapo:handle",
+                key,
+                executionId: recorded.childExecutionId!,
+              },
+            };
+            break;
           }
+          if (shouldDeliver()) {
+            resume = deliverCancel();
+            break;
+          }
+          if (cancelDelivered) {
+            const next = redeliver();
+            if (next === null) return finalizeCancelled(null);
+            resume = next;
+            break;
+          }
+          const spawned = await db.spawn(
+            effect.taskName,
+            effect.params,
+            effect.options.queue ?? queue,
+            effect.options,
+            { executionId, key, label: effect.label, worker: workerId },
+          );
+          history.set(key, {
+            key,
+            label: effect.label,
+            kind: "child",
+            status: "pending",
+            value: null,
+            error: null,
+            childExecutionId: spawned.executionId,
+          });
           resume = {
             type: "next",
             value: {
               kind: "dacapo:handle",
               key,
-              executionId: childExecutionId,
+              executionId: spawned.executionId,
             },
           };
           break;
@@ -395,12 +552,19 @@ export async function driveOnce(
           }
           const pending = rows.filter((r) => r.status === "pending");
           if (pending.length > 0) {
-            return suspendOn(
-              db,
-              executionId,
-              workerId,
-              pending.map((r) => r.key),
-            );
+            if (shouldDeliver()) {
+              resume = deliverCancel();
+              break;
+            }
+            if (cancelDelivered) {
+              const next = redeliver();
+              if (next === null) return finalizeCancelled(null);
+              resume = next;
+              break;
+            }
+            const outcome = await suspendOrDeliver(pending.map((r) => r.key));
+            if (outcome !== null) return outcome;
+            break;
           }
           resume = {
             type: "next",
@@ -411,14 +575,4 @@ export async function driveOnce(
       }
     }
   }
-}
-
-async function suspendOn(
-  db: Db,
-  executionId: string,
-  workerId: string,
-  blockerKeys: string[],
-): Promise<DriveOutcome> {
-  const suspended = await db.suspend(executionId, workerId, blockerKeys);
-  return suspended ? { type: "suspended" } : { type: "redrive" };
 }

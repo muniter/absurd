@@ -154,8 +154,40 @@ export class Dacapo {
     }
   }
 
-  async cancel(executionId: string): Promise<boolean> {
-    return this.db.cancel(executionId);
+  /**
+   * Graceful cancellation: records a request against the execution (and, by
+   * default, its non-detached descendants) and gets a worker to deliver a
+   * CancelledError into each generator, where catch/finally compensation can
+   * run. Returns what happened per execution: 'cancelled' (finalized in
+   * place), 'woken' (suspended, now replaying to deliver), or 'requested'
+   * (running or mid-retry; the worker delivers it).
+   */
+  async cancel(
+    executionId: string,
+    options: { cascade?: boolean; reason?: string } = {},
+  ): Promise<Array<{ executionId: string; action: string }>> {
+    return this.db.requestCancel(
+      executionId,
+      options.cascade ?? true,
+      options.reason ?? null,
+    );
+  }
+
+  /**
+   * The escape hatch: immediately terminate the execution (and, by default,
+   * its non-detached descendants) with NO compensation. A worker mid-drive
+   * discovers this at its next history write and abandons. Returns how many
+   * executions were terminated.
+   */
+  async kill(
+    executionId: string,
+    options: { cascade?: boolean; reason?: string } = {},
+  ): Promise<number> {
+    return this.db.kill(
+      executionId,
+      options.cascade ?? true,
+      options.reason ?? null,
+    );
   }
 
   /** Create a worker bound to this app's registry (not started). */

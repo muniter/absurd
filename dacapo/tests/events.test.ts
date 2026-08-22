@@ -92,33 +92,54 @@ test("uncaught event timeout fails the execution without retries", async () => {
   assert.equal(snapshot.error?.name, "EventTimeoutError");
 });
 
-test("a second wait on the same event name does not re-consume the retained payload", async () => {
-  const { app } = env;
-  const seen: number[] = [];
+test("an event name is an immutable fact: repeat waits agree, repeat emits are no-ops", async () => {
+  const { app, pool } = env;
 
-  // The scenario-6 trap from the Call and Response review: without a
-  // consumption guard, the second wait resolves instantly with the FIRST
-  // emit's retained payload -- a stale delivery, and in a loop, a hot loop.
-  const task = app.task("two-waits", function* (_params: null, ctx) {
-    const first = yield* ctx.waitForEvent<{ n: number }>("tick");
-    yield* ctx.run("record-first", () => seen.push(first.n));
-    const second = yield* ctx.waitForEvent<{ n: number }>("tick");
-    yield* ctx.run("record-second", () => seen.push(second.n));
+  // absurd's semantics, adopted deliberately (their commit 7b63b7a moved TO
+  // first-write-wins after shipping mutable events): an event name is a
+  // one-shot fact per queue. Asking twice gives the same answer twice; a
+  // recurring signal derives names (`tick:${i}`) or uses ctx.promise.
+  const task = app.task("double-checker", function* (_params: null, ctx) {
+    const first = yield* ctx.waitForEvent<{ n: number }>("launched");
+    const second = yield* ctx.waitForEvent<{ n: number }>("launched");
     return [first.n, second.n];
   });
 
-  await app.emitEvent("tick", { n: 1 });
+  await app.emitEvent("launched", { n: 1 });
+  await app.emitEvent("launched", { n: 99 }); // no-op: first write won
+
   const { executionId } = await app.spawn(task, null);
   const worker = app.createWorker({ workerId: "w1" });
-
-  await worker.tick(); // first wait consumes the retained {n: 1}...
-  // ...and the second wait must PARK, not replay the same payload.
-  assert.equal((await app.getExecution(executionId))!.status, "suspended");
-  assert.deepEqual(seen, [1]);
-
-  await app.emitEvent("tick", { n: 2 });
   await worker.tick();
-  assert.deepEqual(await app.getResult(executionId), [1, 2]);
+
+  // Both waits resolve immediately with the same immutable fact.
+  assert.deepEqual(await app.getResult(executionId), [1, 1]);
+
+  // Exactly one event row exists for the name.
+  const { rows } = await pool.query(
+    "select count(*)::int as n, min(payload ->> 'n') as v from dacapo.events where name = 'launched'",
+  );
+  assert.equal(rows[0].n, 1);
+  assert.equal(rows[0].v, "1");
+});
+
+test("a no-op re-emit does not disturb waiters already resolved by the fact", async () => {
+  const { app } = env;
+  const task = app.task("late-arrival", function* (_params: null, ctx) {
+    const payload = yield* ctx.waitForEvent<{ v: string }>("sealed");
+    return payload.v;
+  });
+
+  await app.emitEvent("sealed", { v: "first" });
+  const early = await app.spawn(task, null);
+  const worker = app.createWorker({ workerId: "w1" });
+  await worker.tick();
+  assert.equal(await app.getResult(early.executionId), "first");
+
+  await app.emitEvent("sealed", { v: "second" }); // no-op
+  const late = await app.spawn(task, null);
+  await worker.tick();
+  assert.equal(await app.getResult(late.executionId), "first");
 });
 
 test("one event wakes every waiter on the queue", async () => {

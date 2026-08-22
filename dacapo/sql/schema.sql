@@ -146,11 +146,6 @@ create table if not exists dacapo.promises (
   error              jsonb,
   wake_at            timestamptz,     -- sleep: resolve at; event: reject (timeout) at
   event_name         text,
-  -- Which cached event an event-wait consumed.  Lets a later wait on the
-  -- same name skip already-consumed retained payloads instead of instantly
-  -- re-delivering them (UUIDv7 ids order by real time, so this is monotonic
-  -- even under a frozen test clock).
-  consumed_event_id  uuid,
   child_execution_id uuid references dacapo.executions (id) on delete cascade,
   created_at         timestamptz not null default dacapo.now(),
   settled_at         timestamptz,
@@ -171,6 +166,11 @@ create index if not exists promises_child_idx
   on dacapo.promises (child_execution_id)
   where kind = 'child';
 
+-- An event is an immutable one-shot FACT per (queue, name): first write
+-- wins, later emits are no-ops, and every wait -- including a repeat wait in
+-- the same execution -- resolves with that same fact.  absurd converged on
+-- exactly these semantics after shipping mutable events (their 7b63b7a);
+-- recurring signals derive names ("tick:${i}") or use ctx.promise instead.
 create table if not exists dacapo.events (
   id         uuid primary key default dacapo.uuid_v7(),
   queue      text not null,
@@ -179,8 +179,8 @@ create table if not exists dacapo.events (
   created_at timestamptz not null default dacapo.now()
 );
 
-create index if not exists events_lookup_idx
-  on dacapo.events (queue, name, created_at desc);
+create unique index if not exists events_fact_idx
+  on dacapo.events (queue, name);
 
 ------------------------------------------------------------------------------
 -- internal helpers
@@ -726,29 +726,16 @@ begin
     hashtextextended('dacapo:event:' || v_queue || ':' || p_event_name, 0));
   perform dacapo._assert_owner(p_execution, p_worker);
 
-  -- Retained-message lookup, minus what this execution already consumed:
-  -- a second wait on the same name must park for the NEXT emit, not replay
-  -- the payload the first wait already took (the stale re-delivery trap).
-  select ev.id, ev.payload into v_cached
+  -- Facts are unique per (queue, name): at most one row can match.
+  select ev.payload into v_cached
     from dacapo.events ev
-   where ev.queue = v_queue and ev.name = p_event_name
-     and ev.id > coalesce(
-       (select p2.consumed_event_id from dacapo.promises p2
-         where p2.execution_id = p_execution
-           and p2.kind = 'event' and p2.event_name = p_event_name
-           and p2.consumed_event_id is not null
-         order by p2.consumed_event_id desc
-         limit 1),
-       '00000000-0000-0000-0000-000000000000'::uuid)
-   order by ev.created_at desc, ev.id desc
-   limit 1;
+   where ev.queue = v_queue and ev.name = p_event_name;
 
   if found then
     insert into dacapo.promises
-      (execution_id, key, label, kind, status, value, event_name,
-       consumed_event_id, settled_at)
+      (execution_id, key, label, kind, status, value, event_name, settled_at)
     values (p_execution, p_key, p_label, 'event', 'resolved', v_cached.payload,
-            p_event_name, v_cached.id, dacapo.now())
+            p_event_name, dacapo.now())
     on conflict (execution_id, key) do nothing;
   else
     insert into dacapo.promises (execution_id, key, label, kind, event_name, wake_at)
@@ -976,14 +963,19 @@ begin
   -- Counterpart of the lock in create_event_wait: see the comment there.
   perform pg_advisory_xact_lock(
     hashtextextended('dacapo:event:' || p_queue || ':' || p_name, 0));
+  -- First write wins: a repeat emit of an existing fact is a no-op -- it
+  -- neither changes the payload nor re-runs the wakeup cascade.
   insert into dacapo.events (queue, name, payload)
   values (p_queue, p_name, p_payload)
+  on conflict (queue, name) do nothing
   returning id into v_event_id;
+  if v_event_id is null then
+    return;
+  end if;
 
   with woken as (
     update dacapo.promises p
-       set status = 'resolved', value = p_payload,
-           consumed_event_id = v_event_id, settled_at = dacapo.now()
+       set status = 'resolved', value = p_payload, settled_at = dacapo.now()
       from dacapo.executions e
      where p.execution_id = e.id
        and e.queue = p_queue

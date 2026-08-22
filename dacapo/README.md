@@ -266,11 +266,11 @@ the order they'd matter:
   absurd has been accumulating.
 - Serialization is `JSON.stringify`, with all the absurd-inherited caveats
   (`undefined` → `null`, `Date` → string, no `Map`/`Set`/`BigInt`).
-- Event semantics are "retained message": awaiting a name resolves with the
-  most recently emitted payload (or the next one) **that this execution has
-  not already consumed** — a repeat wait on the same name parks for the next
-  emit instead of instantly replaying the stale payload. Retained events
-  expire with `cleanup`'s TTL, so an await registered after that sees only
-  future emits. absurd instead chose immutable first-write-wins events; both
-  are coherent, but code migrating between the two should mind the
-  difference.
+- Event semantics are absurd's: an event name is an **immutable one-shot
+  fact** per queue — first write wins, later emits are no-ops, and every
+  wait (a repeat wait in the same execution included) resolves with that
+  same fact. A recurring signal derives names (`packed:${orderId}`,
+  `tick:${i}`); an instance-scoped signal uses `ctx.promise`. Facts expire
+  with `cleanup`'s TTL. (dacapo briefly shipped retained-latest semantics
+  with per-execution consumption tracking; it was replaced with facts —
+  the model absurd also converged on after being burned by mutable events.)

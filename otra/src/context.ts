@@ -92,7 +92,7 @@ export class Ctx {
    * Run a critical section that must not be interrupted by cancellation:
    * delivery of CancelledError is deferred until the body exits. This is the
    * forward-direction shield (Temporal's `nonCancellable`); note that plain
-   * catch/finally compensation does NOT need it in dacapo.
+   * catch/finally compensation does NOT need it in otra.
    */
   *uninterruptible<T>(body: () => Generator<Effect, T, unknown>): Op<T> {
     yield { type: "shield", on: true };
@@ -161,7 +161,7 @@ export class Ctx {
   /**
    * Create an externally-settleable durable promise.  Returns a normal
    * handle (redeem with `ctx.await` / `ctx.all`) plus an opaque token
-   * (`dcp_...`) to hand to the outside world; regular code settles exactly
+   * (`otr_...`) to hand to the outside world; regular code settles exactly
    * this promise with `app.resolvePromise(token, value)` or
    * `app.rejectPromise(token, error)`.  With a timeout, the await throws a
    * catchable `TimeoutError` instead of waiting forever.

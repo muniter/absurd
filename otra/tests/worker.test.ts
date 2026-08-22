@@ -96,7 +96,7 @@ test("the concurrency cap holds while slots are saturated", async () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(atGate.size, 2);
     const { rows } = await pool.query(
-      "select count(*)::int as n from dacapo.executions where status = 'running'",
+      "select count(*)::int as n from otra.executions where status = 'running'",
     );
     assert.equal(rows[0].n, 2);
 
@@ -106,7 +106,7 @@ test("the concurrency cap holds while slots are saturated", async () => {
       async () => {
         gate.emit("release");
         const { rows: done } = await pool.query(
-          "select count(*)::int as n from dacapo.executions where status = 'completed'",
+          "select count(*)::int as n from otra.executions where status = 'completed'",
         );
         return done[0].n === 5;
       },
@@ -151,7 +151,7 @@ test("a freed slot claims new work immediately, not at the next poll", async () 
       async () => {
         gate.emit("release");
         const { rows } = await pool.query(
-          "select count(*)::int as n from dacapo.executions where status = 'completed'",
+          "select count(*)::int as n from otra.executions where status = 'completed'",
         );
         return rows[0].n === 3;
       },

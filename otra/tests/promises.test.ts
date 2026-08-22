@@ -36,7 +36,7 @@ test("human-in-the-loop: outside code resolves a promise by token", async () => 
   await worker.tick();
 
   assert.equal((await app.getExecution(executionId))!.status, "suspended");
-  assert.ok(handedOut!.startsWith("dcp_"), `token looks opaque: ${handedOut}`);
+  assert.ok(handedOut!.startsWith("otr_"), `token looks opaque: ${handedOut}`);
 
   const settled = await app.resolvePromise(handedOut!, { approvedBy: "hazel" });
   assert.equal(settled, true);
@@ -215,10 +215,10 @@ test("only external promises can be settled from outside", async () => {
 
   // Grab the internal run checkpoint's row id and try to settle it.
   const { rows } = await pool.query(
-    "select id from dacapo.promises where execution_id = $1 and key = 'step'",
+    "select id from otra.promises where execution_id = $1 and key = 'step'",
     [executionId],
   );
-  assert.equal(await app.resolvePromise(`dcp_${rows[0].id}`, "hijack"), false);
+  assert.equal(await app.resolvePromise(`otr_${rows[0].id}`, "hijack"), false);
 
   // And a malformed token is rejected loudly, not treated as a miss.
   await assert.rejects(

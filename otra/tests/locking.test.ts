@@ -11,12 +11,12 @@ import { createTestEnv, waitFor, type TestEnv } from "./helpers.ts";
 // test *observes the block* via pg_stat_activity (wait_event_type = 'Lock')
 // instead of sleeping, then A commits and we assert B converged correctly.
 //
-// This turns the suspend-vs-resolve race -- the crux of dacapo's "no lost
+// This turns the suspend-vs-resolve race -- the crux of otra's "no lost
 // wakeups" claim, argued in a comment in sql/schema.sql -- into something
 // the suite actually forces and verifies, in both interleavings.
 
 const DSN =
-  process.env.DACAPO_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
+  process.env.OTRA_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
 
 let env: TestEnv;
 let a: pg.Client;
@@ -55,17 +55,17 @@ async function waitUntilBlockedOnLock(pid: number): Promise<void> {
 async function parentAndChild(): Promise<{ parent: string; child: string }> {
   const { pool } = env;
   const { rows: p } = await pool.query(
-    "select execution_id from dacapo.spawn('parent-fn', '{}'::jsonb)",
+    "select execution_id from otra.spawn('parent-fn', '{}'::jsonb)",
   );
   const parent = p[0].execution_id as string;
-  await pool.query("select * from dacapo.claim('default', 'w1', 30, 1)");
+  await pool.query("select * from otra.claim('default', 'w1', 30, 1)");
   const { rows: c } = await pool.query(
-    "select execution_id from dacapo.spawn('child-fn', '{}'::jsonb, 'default', '{}', $1, 'child-key', 'child-fn', 'w1')",
+    "select execution_id from otra.spawn('child-fn', '{}'::jsonb, 'default', '{}', $1, 'child-key', 'child-fn', 'w1')",
     [parent],
   );
   const child = c[0].execution_id as string;
   const { rows: claimed } = await pool.query(
-    "select execution_id from dacapo.claim('default', 'w2', 30, 1)",
+    "select execution_id from otra.claim('default', 'w2', 30, 1)",
   );
   assert.equal(claimed[0].execution_id, child);
   return { parent, child };
@@ -78,16 +78,15 @@ test("suspend-then-resolve: a child completing against a parking parent still wa
   // is held, the suspension is not yet visible.
   await a.query("begin");
   const { rows: suspendResult } = await a.query(
-    "select suspended from dacapo.suspend($1, 'w1', array['child-key'])",
+    "select suspended from otra.suspend($1, 'w1', array['child-key'])",
     [parent],
   );
   assert.equal(suspendResult[0].suspended, true);
 
   // B completes the child; its wake of the parent must block on A's lock.
-  const completing = b.query(
-    "select dacapo.complete($1, 'w2', '\"r\"'::jsonb)",
-    [child],
-  );
+  const completing = b.query("select otra.complete($1, 'w2', '\"r\"'::jsonb)", [
+    child,
+  ]);
   await waitUntilBlockedOnLock(bPid);
 
   await a.query("commit");
@@ -98,7 +97,7 @@ test("suspend-then-resolve: a child completing against a parking parent still wa
   const snapshot = (await env.app.getExecution(parent))!;
   assert.equal(snapshot.status, "pending");
   const { rows: promise } = await env.pool.query(
-    "select status, value from dacapo.promises where execution_id = $1 and key = 'child-key'",
+    "select status, value from otra.promises where execution_id = $1 and key = 'child-key'",
     [parent],
   );
   assert.equal(promise[0].status, "resolved");
@@ -110,11 +109,11 @@ test("resolve-then-suspend: a parent parking against a completed child refuses t
   // A completes the child and holds the transaction open: the child promise
   // is settled (invisibly) and the parent's row lock is held by _wake.
   await a.query("begin");
-  await a.query("select dacapo.complete($1, 'w2', '\"r\"'::jsonb)", [child]);
+  await a.query("select otra.complete($1, 'w2', '\"r\"'::jsonb)", [child]);
 
   // B (the parent's worker) tries to park; it must block on the parent row.
   const parking = b.query(
-    "select suspended from dacapo.suspend($1, 'w1', array['child-key'])",
+    "select suspended from otra.suspend($1, 'w1', array['child-key'])",
     [parent],
   );
   await waitUntilBlockedOnLock(bPid);

@@ -6,7 +6,7 @@ status (the flag column + journal row carry the state; see
 tests/compensation.test.ts). Remaining tiers: leaf-first finalization,
 preemptible runs, pause/resume. This documents how production
 durable-execution engines handle cancellation of running executions, and the
-design dacapo should adopt. Compiled from primary sources (official docs,
+design otra should adopt. Compiled from primary sources (official docs,
 SDK source, design blogs) in Aug 2026.
 
 ## Survey
@@ -46,7 +46,7 @@ the parent reaching a closed state.
 
 ### Restate
 
-Promise-tree shaped, TS-first — the closest relative to dacapo.
+Promise-tree shaped, TS-first — the closest relative to otra.
 
 - Cancellation surfaces as a `TerminalError` "thrown at the next await
   point". An in-flight `ctx.run` is **not aborted**: "if cancelled during run
@@ -97,7 +97,7 @@ The Durable Function Tree part 2:
 > "errors propagate up, cancellations propagate down the tree"
 
 Failure propagation is *data* travelling up through promise settlement
-(dacapo has this: `_settle_child_promises`); cancellation is *authority*
+(otra has this: `_settle_child_promises`); cancellation is *authority*
 travelling down through the ownership tree — a different write path.
 
 ### Azure Durable Functions / Inngest (brief)
@@ -136,11 +136,11 @@ Three convergent facts:
 3. Cascade defaults are contested, but everyone who cascades ships a
    per-child detach.
 
-## Recommended design for dacapo
+## Recommended design for otra
 
 ### The constraint that decides everything
 
-dacapo's `_assert_owner` guards every history write with
+otra's `_assert_owner` guards every history write with
 `status = 'running' and claimed_by = worker`. Therefore flipping a running
 execution to `'cancelled'` makes all subsequent writes illegal — compensation
 could execute but never checkpoint, i.e. the DBOS dead end. So:
@@ -149,7 +149,7 @@ could execute but never checkpoint, i.e. the DBOS dead end. So:
 `'running'`, the claim stays held, and every existing guard keeps working —
 which means `catch`/`finally` blocks can run `ctx.run` compensation steps
 that checkpoint normally, with **no `nonCancellable` wrapper needed**. That
-is dacapo's structural advantage over Temporal TS here, and it falls
+is otra's structural advantage over Temporal TS here, and it falls
 directly out of the request-flag choice.
 
 ### v1 semantics
@@ -178,7 +178,7 @@ directly out of the request-flag choice.
   (graceful: flag + wake suspended targets so they replay and unwind;
   pending-with-no-history finalizes immediately) and
   `app.kill(id, {cascade, reason})` (today's `cancel` extended to running
-  rows; discovered as a new sqlstate **DC002** ≠ DC001, so a kill is
+  rows; discovered as a new sqlstate **OT002** ≠ OT001, so a kill is
   reported as `killed`, not confused with a stolen claim, and runs no
   compensation).
 - **Cascade on by default, top-down, one transaction** (locks in id order),
@@ -205,7 +205,7 @@ restricts compensation to local `run` steps. v2, in order:
 3. **`preemptible` runs**: AbortSignal into the step fn; on abort, don't
    record the run (DBOS).
 4. **LISTEN/NOTIFY on cancel** for millisecond discovery.
-5. **Out-of-band hook**: emit `dacapo.cancelled` event on finalize
+5. **Out-of-band hook**: emit `otra.cancelled` event on finalize
    (Inngest's pattern) so cleanup can be a separate durable task with its
    own fault domain.
 6. **Operator pause/resume as a distinct `'paused'` status** — never bolted
@@ -220,7 +220,7 @@ empty-history pending finalizes without a worker; catch-and-return still
 ends `'cancelled'`; catch-and-throw-other ends `'cancelled'` without retry.
 Compensation: `finally` runs are checkpointed; reverse saga unwind; remote
 effects in compensation are refused; grace cutoff; worker crash
-mid-compensation finalizes via the sweep. Kill: DC002 vs DC001
+mid-compensation finalizes via the sweep. Kill: OT002 vs OT001
 distinguishable; no compensation runs; kill-during-cancel converges.
 Cascade: tree of four cancels with per-node compensation; detached child
 survives and settles against a terminal parent; concurrent overlapping

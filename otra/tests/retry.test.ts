@@ -123,9 +123,9 @@ test("a crashed worker's claim expires and another worker resumes the task", asy
 
   // Worker A claims the execution, writes the first checkpoint, then "dies"
   // (we simulate the crash by doing both directly, without ever finishing).
-  await pool.query("select * from dacapo.claim('default', 'worker-a', 30, 1)");
+  await pool.query("select * from otra.claim('default', 'worker-a', 30, 1)");
   await pool.query(
-    "select dacapo.record_run($1, 'worker-a', 'before-crash', 'before-crash', '\"checkpointed\"'::jsonb, 30)",
+    "select otra.record_run($1, 'worker-a', 'before-crash', 'before-crash', '\"checkpointed\"'::jsonb, 30)",
     [executionId],
   );
 

@@ -55,7 +55,7 @@ export class Worker {
     this.batchSize = options.batchSize ?? this.concurrency;
     this.pollIntervalMs = options.pollIntervalMs ?? 250;
     this.onError =
-      options.onError ?? ((err) => console.error("dacapo worker error:", err));
+      options.onError ?? ((err) => console.error("otra worker error:", err));
   }
 
   /**

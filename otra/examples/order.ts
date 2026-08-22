@@ -1,16 +1,16 @@
 /**
- * The order-fulfillment example from absurd's README, rewritten for dacapo's
+ * The order-fulfillment example from absurd's README, rewritten for otra's
  * generator API.  Note what became possible: charging and reserving run as
  * real parallel child executions on the same queue, and the parent genuinely
  * suspends (zero worker footprint) while it waits for them and for the
  * warehouse event.
  *
  * Run against a Postgres with the schema applied:
- *   DACAPO_DATABASE_URL=postgres://... node --experimental-strip-types examples/order.ts
+ *   OTRA_DATABASE_URL=postgres://... node --experimental-strip-types examples/order.ts
  */
-import { Dacapo } from "../src/index.ts";
+import { Otra } from "../src/index.ts";
 
-const app = new Dacapo({ queue: "orders" });
+const app = new Otra({ queue: "orders" });
 
 interface OrderParams {
   orderId: string;

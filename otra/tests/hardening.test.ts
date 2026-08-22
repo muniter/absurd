@@ -20,19 +20,19 @@ test("a zombie worker cannot fail an execution it does not own", async () => {
 
   // A live worker claims it...
   const { rows: claimed } = await pool.query(
-    "select * from dacapo.claim('default', 'worker-live', 30, 1)",
+    "select * from otra.claim('default', 'worker-live', 30, 1)",
   );
   assert.equal(claimed.length, 1);
 
   // ...and a worker whose lease was stolen (or never existed) reports a
   // failure.  This must be a no-op: the live worker owns the execution.
   await pool.query(
-    `select * from dacapo.fail_attempt($1, 'worker-zombie', '{"message":"zombie"}'::jsonb, true)`,
+    `select * from otra.fail_attempt($1, 'worker-zombie', '{"message":"zombie"}'::jsonb, true)`,
     [executionId],
   );
 
   const { rows } = await pool.query(
-    "select status, claimed_by, attempt from dacapo.executions where id = $1",
+    "select status, claimed_by, attempt from otra.executions where id = $1",
     [executionId],
   );
   assert.equal(rows[0].status, "running");
@@ -57,16 +57,16 @@ test("cleanup deletes finished execution trees and old events", async () => {
   assert.equal((await app.getExecution(executionId))!.status, "completed");
 
   await env.advance(100 * 86400);
-  await pool.query("select dacapo.cleanup(interval '30 days')");
+  await pool.query("select otra.cleanup(interval '30 days')");
 
   const { rows: executions } = await pool.query(
-    "select count(*)::int as n from dacapo.executions",
+    "select count(*)::int as n from otra.executions",
   );
   const { rows: promises } = await pool.query(
-    "select count(*)::int as n from dacapo.promises",
+    "select count(*)::int as n from otra.promises",
   );
   const { rows: events } = await pool.query(
-    "select count(*)::int as n from dacapo.events",
+    "select count(*)::int as n from otra.events",
   );
   assert.equal(executions[0].n, 0);
   assert.equal(promises[0].n, 0);
@@ -77,31 +77,29 @@ test("claiming one queue does not fire another queue's timers", async () => {
   const { pool } = env;
 
   const { rows: spawned } = await pool.query(
-    "select execution_id from dacapo.spawn('sleeper', '{}'::jsonb, 'queue-b')",
+    "select execution_id from otra.spawn('sleeper', '{}'::jsonb, 'queue-b')",
   );
   const executionId = spawned[0].execution_id;
-  await pool.query("select * from dacapo.claim('queue-b', 'w1', 30, 1)");
+  await pool.query("select * from otra.claim('queue-b', 'w1', 30, 1)");
   await pool.query(
-    "select * from dacapo.create_sleep($1, 'w1', 's1', '$sleep', 60)",
+    "select * from otra.create_sleep($1, 'w1', 's1', '$sleep', 60)",
     [executionId],
   );
-  await pool.query("select dacapo.suspend($1, 'w1', array['s1'])", [
-    executionId,
-  ]);
+  await pool.query("select otra.suspend($1, 'w1', array['s1'])", [executionId]);
 
   await env.advance(61);
 
   // A worker on queue-a sweeps; queue-b's timer is not its business.
-  await pool.query("select * from dacapo.claim('queue-a', 'w2', 30, 5)");
+  await pool.query("select * from otra.claim('queue-a', 'w2', 30, 5)");
   const { rows: after } = await pool.query(
-    "select status from dacapo.promises where execution_id = $1 and key = 's1'",
+    "select status from otra.promises where execution_id = $1 and key = 's1'",
     [executionId],
   );
   assert.equal(after[0].status, "pending");
 
   // A worker on queue-b fires it and claims the woken execution.
   const { rows: claimed } = await pool.query(
-    "select * from dacapo.claim('queue-b', 'w1', 30, 5)",
+    "select * from otra.claim('queue-b', 'w1', 30, 5)",
   );
   assert.equal(claimed.length, 1);
   assert.equal(claimed[0].execution_id, executionId);
@@ -110,7 +108,7 @@ test("claiming one queue does not fire another queue's timers", async () => {
 test("exponential backoff saturates instead of overflowing at high attempts", async () => {
   const { pool } = env;
   const { rows } = await pool.query(
-    `select extract(epoch from dacapo._backoff(
+    `select extract(epoch from otra._backoff(
        '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 300}'::jsonb,
        100000
      ))::int as seconds`,
@@ -134,7 +132,7 @@ test("top-level spawns with an idempotency key never duplicate", async () => {
   assert.equal(ids.size, 1);
 
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.executions where function_name = 'webhook-handler'",
+    "select count(*)::int as n from otra.executions where function_name = 'webhook-handler'",
   );
   assert.equal(rows[0].n, 1);
 

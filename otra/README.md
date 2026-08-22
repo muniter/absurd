@@ -1,13 +1,14 @@
-# dacapo
+# otra
 
-*Durable execution that plays again from the top.*
+*¡Otra! — durable execution that plays it again.*
 
-dacapo is an experimental sibling of [absurd](../README.md): the same
-philosophy — all coordination logic lives in Postgres stored functions, the
-SDK stays thin — but rebuilt around **durable promises** and a
-**generator-based API**. It is TypeScript-only and self-contained in this
-directory (its own [`sql/schema.sql`](sql/schema.sql), its own SDK, its own
-tests).
+otra is a generator-based durable execution engine on Postgres, built on
+durable promises. It began as an experimental sibling of
+[absurd](https://github.com/earendil-works/absurd) and keeps its philosophy —
+all coordination logic lives in Postgres stored functions, the SDK stays
+thin — rebuilt around **durable promises** and a **generator-based API**.
+TypeScript-only and self-contained: its own [`sql/schema.sql`](sql/schema.sql),
+its own SDK, its own tests.
 
 The design follows Jack Vanlightly's *Theory of Durable Execution* series,
 which is the best available explanation of the primitives involved:
@@ -17,7 +18,7 @@ which is the best available explanation of the primitives involved:
 - [The Durable Function Tree — Part 2](https://jack-vanlightly.com/blog/2025/12/4/the-durable-function-tree-part-2)
 - [The Three Durable Function Forms](https://jack-vanlightly.com/blog/2025/12/10/the-three-durable-function-forms)
 
-("Da capo" is the musical instruction to repeat from the beginning — which is
+("¡Otra!" is what the crowd shouts for an encore — *again!* — which is
 exactly how recovery works here: re-execute from the top, fast-forwarding
 through memoized results.)
 
@@ -79,9 +80,9 @@ replayed as an event wait, say) is detected and fails the execution with a
 ## Example
 
 ```typescript
-import { Dacapo } from "dacapo";
+import { Otra } from "otra";
 
-const app = new Dacapo({ db: process.env.DATABASE_URL, queue: "orders" });
+const app = new Otra({ db: process.env.DATABASE_URL, queue: "orders" });
 
 const processPayment = app.task("process-payment", function* (params: { amount: number }, ctx) {
   return yield* ctx.run("charge", () => stripe.charges.create({ amount: params.amount }));
@@ -126,7 +127,7 @@ through:
   `DurableHandle`. Replay-safe: the child promise is the memo, so replays
   never double-spawn.
 - `ctx.promise(label?, { timeout? })` — create an externally-settleable
-  promise: a normal handle plus an opaque token (`dcp_...`) to hand to the
+  promise: a normal handle plus an opaque token (`otr_...`) to hand to the
   outside world (an approval link, a webhook correlation id). Regular code
   settles exactly that promise with `app.resolvePromise(token, value)` /
   `app.rejectPromise(token, error)` — write-once, waking the suspended
@@ -169,7 +170,7 @@ Two verbs, following every production engine surveyed in
   delivered as a catchable `CancelledError` thrown into the generator at the
   first effect needing new work. Compensation in plain `catch`/`finally` may
   run `ctx.run` steps that **checkpoint normally** — no `nonCancellable`
-  wrapper, dacapo's ergonomic edge over Temporal TS. Compensation may even
+  wrapper, otra's ergonomic edge over Temporal TS. Compensation may even
   **suspend**: call durable children (`ctx.call(refundTask, …)`), sleep, or
   wait — delivery is journaled as a promise row (kind `cancel`, key
   `$cancel`) recording *where* the CancelledError was thrown, so every
@@ -183,8 +184,8 @@ Two verbs, following every production engine surveyed in
   Test with `isCancellation(err)` — also true for an awaited child that was
   cancelled.
 - `app.kill(id, { cascade, reason })` — **immediate**, no compensation. The
-  driving worker discovers sqlstate `DC002` at its next history write and
-  abandons (reported as `killed`, distinct from a stolen claim's `DC001`).
+  driving worker discovers sqlstate `OT002` at its next history write and
+  abandons (reported as `killed`, distinct from a stolen claim's `OT001`).
 
 ## How the pieces fit
 
@@ -193,7 +194,7 @@ Two verbs, following every production engine surveyed in
 (atomic against concurrent resolution — no lost wakeups), retry scheduling
 with backoff, claim-expiry recovery, and result propagation up the tree. All
 of it inside [`sql/schema.sql`](sql/schema.sql); the SDK never issues SQL
-beyond `select * from dacapo.<function>(...)`.
+beyond `select * from otra.<function>(...)`.
 
 **The worker owns**: replaying generators. Claim a batch, drive each one:
 inject memoized results at each `yield`, execute the first unrecorded `run`
@@ -201,15 +202,15 @@ inject memoized results at each `yield`, execute the first unrecorded `run`
 loss during a long step), and park the execution when it blocks on an
 unresolved remote promise.
 
-Three tables: `dacapo.executions` (the tree), `dacapo.promises` (the
-histories), `dacapo.events` (the cache). States:
+Three tables: `otra.executions` (the tree), `otra.promises` (the
+histories), `otra.events` (the cache). States:
 `pending → running → suspended/completed/failed/cancelled`. Retries are
 attempt-scoped like absurd: the *task* retries, checkpointed steps don't
 re-run.
 
 Two details worth stealing even if you throw the rest away:
 
-- `dacapo.suspend()` locks the execution row *before* checking whether any
+- `otra.suspend()` locks the execution row *before* checking whether any
   blocker already settled, while resolvers lock promise-then-execution; the
   race between "I'm going to sleep" and "your child just finished" therefore
   always converges (refuse-to-suspend → immediate replay, or wake-after-park).
@@ -220,12 +221,12 @@ Two details worth stealing even if you throw the rest away:
 ## Testing
 
 Tests are plain `node:test` against a real Postgres, with database time
-frozen via `dacapo.set_fake_now()` (stored in a table, not a GUC, so every
+frozen via `otra.set_fake_now()` (stored in a table, not a GUC, so every
 pooled connection sees the same fake clock — no `max: 1` workaround needed):
 
 ```bash
-# any Postgres >= 14 works; tests drop/recreate the dacapo schema
-DACAPO_TEST_DB=postgres://postgres@127.0.0.1:5433/postgres npm test
+# any Postgres >= 14 works; tests drop/recreate the otra schema
+OTRA_TEST_DB=postgres://postgres@127.0.0.1:5433/postgres npm test
 ```
 
 The suite covers memoization across suspension, replay determinism, the
@@ -241,7 +242,7 @@ mining absurd's commit history for bugs it already paid for — each test cites
 the absurd commit it descends from: the await/emit lost-wakeup race
 (serialized via per-event advisory locks; absurd `bcde0df`), zombie workers
 writing checkpoints or spawning children into stolen executions (ownership
-guards raising sqlstate `DC001`; absurd's `AB002`), retry-strategy validation
+guards raising sqlstate `OT001`; absurd's `AB002`), retry-strategy validation
 at spawn plus a one-day hard cap and a poison-proof claim sweep (absurd
 `866480d`), backoff overflow saturation, bounded subtree-aware cleanup,
 idempotent spawn races, two-worker claim races, worker head-of-line blocking,
@@ -253,7 +254,7 @@ claim (absurd `4aec33e`).
 An experiment, not a product. Deliberately out of scope so far, roughly in
 the order they'd matter:
 
-- `LISTEN/NOTIFY`-driven wakeups (the SQL already emits `dacapo_wake`
+- `LISTEN/NOTIFY`-driven wakeups (the SQL already emits `otra_wake`
   notifications; the worker currently just polls).
 - A `race` combinator next to `all`.
 - Cancellation, remaining tiers: leaf-first finalization (a parent waits for
@@ -271,6 +272,6 @@ the order they'd matter:
   wait (a repeat wait in the same execution included) resolves with that
   same fact. A recurring signal derives names (`packed:${orderId}`,
   `tick:${i}`); an instance-scoped signal uses `ctx.promise`. Facts expire
-  with `cleanup`'s TTL. (dacapo briefly shipped retained-latest semantics
+  with `cleanup`'s TTL. (otra briefly shipped retained-latest semantics
   with per-execution consumption tracking; it was replaced with facts —
   the model absurd also converged on after being burned by mutable events.)

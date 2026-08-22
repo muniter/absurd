@@ -1,5 +1,5 @@
 /**
- * Core types for dacapo, a generator-based durable execution engine on
+ * Core types for otra, a generator-based durable execution engine on
  * Postgres.
  *
  * Durable functions are written as generator functions.  Every suspension
@@ -28,7 +28,7 @@ export interface ErrorPayload {
   [key: string]: JsonValue | undefined;
 }
 
-/** Retry configuration, interpreted by the database (see dacapo._backoff). */
+/** Retry configuration, interpreted by the database (see otra._backoff). */
 export interface RetryStrategy {
   kind?: "exponential" | "fixed";
   base_s?: number;
@@ -75,7 +75,7 @@ export interface TaskHandle<P = unknown, R = unknown> {
  * memoized promise history.
  */
 export interface DurableHandle<R = unknown> {
-  readonly kind: "dacapo:handle";
+  readonly kind: "otra:handle";
   /** Promise key within the owning execution's history. */
   readonly key: string;
   /** The child execution this promise tracks. */
@@ -87,13 +87,13 @@ export function isDurableHandle(value: unknown): value is DurableHandle {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as { kind?: unknown }).kind === "dacapo:handle"
+    (value as { kind?: unknown }).kind === "otra:handle"
   );
 }
 
 /**
  * A handle to an externally-settleable promise (from `ctx.promise`), plus
- * the opaque token (`dcp_...`) the task hands to the outside world so that
+ * the opaque token (`otr_...`) the task hands to the outside world so that
  * `app.resolvePromise` / `app.rejectPromise` can settle exactly this one.
  * Redeemed like any other handle, with `ctx.await` / `ctx.all`.
  */
@@ -218,7 +218,7 @@ export interface ExecutionSnapshot {
 // Errors
 // ---------------------------------------------------------------------------
 
-export class DacapoError extends Error {}
+export class OtraError extends Error {}
 
 /**
  * Replay diverged from the recorded promise history (a promise key was
@@ -226,7 +226,7 @@ export class DacapoError extends Error {}
  * non-deterministic control flow or a code change that reordered steps.
  * Non-retryable: replaying cannot help.
  */
-export class DeterminismViolationError extends DacapoError {
+export class DeterminismViolationError extends OtraError {
   constructor(message: string) {
     super(message);
     this.name = "DeterminismViolationError";
@@ -234,7 +234,7 @@ export class DeterminismViolationError extends DacapoError {
 }
 
 /** An awaited child execution failed permanently (or was cancelled). */
-export class ChildFailedError extends DacapoError {
+export class ChildFailedError extends OtraError {
   readonly executionId: string;
   readonly errorPayload: ErrorPayload;
 
@@ -249,7 +249,7 @@ export class ChildFailedError extends DacapoError {
 }
 
 /** A durable wait timed out. Catchable inside the durable function. */
-export class TimeoutError extends DacapoError {
+export class TimeoutError extends OtraError {
   constructor(message: string) {
     super(message);
     this.name = "TimeoutError";
@@ -271,7 +271,7 @@ export class EventTimeoutError extends TimeoutError {
  * rethrow, or throw something else -- the engine finalizes the execution to
  * 'cancelled'.
  */
-export class CancelledError extends DacapoError {
+export class CancelledError extends OtraError {
   readonly retryable = false;
 
   constructor(message = "execution was cancelled") {
@@ -293,7 +293,7 @@ export function isCancellation(err: unknown): boolean {
 }
 
 /** Thrown by client-side result helpers when an execution ends badly. */
-export class ExecutionFailedError extends DacapoError {
+export class ExecutionFailedError extends OtraError {
   readonly executionId: string;
   readonly status: ExecutionStatus;
   readonly errorPayload: ErrorPayload | null;
@@ -314,7 +314,7 @@ export class ExecutionFailedError extends DacapoError {
 }
 
 /** Wrap an error to force a specific retryable classification. */
-export class TaskError extends DacapoError {
+export class TaskError extends OtraError {
   readonly retryable: boolean;
 
   constructor(message: string, retryable: boolean) {

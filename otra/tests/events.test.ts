@@ -117,7 +117,7 @@ test("an event name is an immutable fact: repeat waits agree, repeat emits are n
 
   // Exactly one event row exists for the name.
   const { rows } = await pool.query(
-    "select count(*)::int as n, min(payload ->> 'n') as v from dacapo.events where name = 'launched'",
+    "select count(*)::int as n, min(payload ->> 'n') as v from otra.events where name = 'launched'",
   );
   assert.equal(rows[0].n, 1);
   assert.equal(rows[0].v, "1");

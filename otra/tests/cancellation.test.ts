@@ -12,10 +12,10 @@ import { createTestEnv, waitFor, type TestEnv } from "./helpers.ts";
 // 'running'), delivered as a CancelledError thrown into the generator at the
 // first effect needing new work. Compensation in catch/finally may run local
 // ctx.run steps, which checkpoint normally. The engine owns the terminal
-// state. kill() is the escape hatch: immediate, no compensation (DC002).
+// state. kill() is the escape hatch: immediate, no compensation (OT002).
 
 const DSN =
-  process.env.DACAPO_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
+  process.env.OTRA_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
 
 let env: TestEnv;
 beforeEach(async () => {
@@ -81,7 +81,7 @@ test("cancelling a suspended execution wakes it and delivers at the blocked yiel
   // ran exactly once and was recorded as a promise.
   assert.deepEqual(calls, { forward: 1, compensate: 1 });
   const { rows } = await pool.query(
-    "select status from dacapo.promises where execution_id = $1 and key = 'compensate'",
+    "select status from otra.promises where execution_id = $1 and key = 'compensate'",
     [executionId],
   );
   assert.equal(rows[0].status, "resolved");
@@ -192,7 +192,7 @@ test("a running execution discovers cancellation through the heartbeat", async (
     // The in-flight step finished and was recorded (nobody preempts a local
     // step by default); the next forward step never ran; compensation did.
     const { rows } = await pool.query(
-      "select key, status from dacapo.promises where execution_id = $1 order by key",
+      "select key, status from otra.promises where execution_id = $1 order by key",
       [executionId],
     );
     const keys = rows.map((r: { key: string }) => r.key).sort();
@@ -205,7 +205,7 @@ test("a running execution discovers cancellation through the heartbeat", async (
   }
 });
 
-test("kill stops a running execution without compensation (DC002, not DC001)", async () => {
+test("kill stops a running execution without compensation (OT002, not OT001)", async () => {
   const { app, pool } = env;
   const gate = new EventEmitter();
   let finallyRan = false;
@@ -236,13 +236,13 @@ test("kill stops a running execution without compensation (DC002, not DC001)", a
     await app.kill(executionId, { reason: "stuck" });
     assert.equal((await app.getExecution(executionId))!.status, "cancelled");
 
-    // Let the in-flight step finish; its checkpoint write gets DC002 and the
+    // Let the in-flight step finish; its checkpoint write gets OT002 and the
     // worker abandons quietly -- no compensation, no history writes.
     gate.emit("release");
     await waitFor(
       async () => {
         const { rows } = await pool.query(
-          "select count(*)::int as n from dacapo.executions where status = 'running'",
+          "select count(*)::int as n from otra.executions where status = 'running'",
         );
         return rows[0].n === 0;
       },
@@ -250,7 +250,7 @@ test("kill stops a running execution without compensation (DC002, not DC001)", a
     );
 
     const { rows: promises } = await pool.query(
-      "select count(*)::int as n from dacapo.promises where execution_id = $1",
+      "select count(*)::int as n from otra.promises where execution_id = $1",
       [executionId],
     );
     assert.equal(promises[0].n, 0);
@@ -293,7 +293,7 @@ test("cancel cascades to children by default; detached children survive", async 
 
   const { app: _, pool } = env;
   const { rows } = await pool.query(
-    "select function_name, status from dacapo.executions where parent_id = $1",
+    "select function_name, status from otra.executions where parent_id = $1",
     [executionId],
   );
   const statuses = new Map(
@@ -310,7 +310,7 @@ test("cancel cascades to children by default; detached children survive", async 
   await env.advance(6);
   await worker.drain();
   const { rows: after } = await pool.query(
-    "select status from dacapo.executions where function_name = 'audit'",
+    "select status from otra.executions where function_name = 'audit'",
   );
   assert.equal(after[0].status, "completed");
 });
@@ -337,7 +337,7 @@ test("a cancelled child rejects the parent's await as a cancellation", async () 
 
   const { pool } = env;
   const { rows } = await pool.query(
-    "select id from dacapo.executions where function_name = 'cancellable-child'",
+    "select id from otra.executions where function_name = 'cancellable-child'",
   );
   await app.cancel(rows[0].id); // cancel the child only
   await worker.drain();
@@ -382,7 +382,7 @@ test("ctx.uninterruptible defers delivery until the critical section exits", asy
   // happened at the first effect after the shield.
   assert.deepEqual(calls, { a: 1, b: 1, outside: 0 });
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.promises where execution_id = $1 and key in ('critical-a', 'critical-b') and status = 'resolved'",
+    "select count(*)::int as n from otra.promises where execution_id = $1 and key in ('critical-a', 'critical-b') and status = 'resolved'",
     [executionId],
   );
   assert.equal(rows[0].n, 2);
@@ -412,26 +412,24 @@ test("cancel-vs-suspend race converges in both interleavings", async () => {
     // Interleaving 1: suspend lands first, cancel second -> cancel must see
     // the suspension and wake the execution.
     let { rows: s } = await pool.query(
-      "select execution_id from dacapo.spawn('racer', '{}'::jsonb)",
+      "select execution_id from otra.spawn('racer', '{}'::jsonb)",
     );
     const first = s[0].execution_id;
-    await pool.query("select * from dacapo.claim('default', 'w1', 30, 1)");
+    await pool.query("select * from otra.claim('default', 'w1', 30, 1)");
     await pool.query(
-      "select * from dacapo.create_sleep($1, 'w1', 's1', '$sleep', 3600)",
+      "select * from otra.create_sleep($1, 'w1', 's1', '$sleep', 3600)",
       [first],
     );
     await a.query("begin");
-    await a.query("select * from dacapo.suspend($1, 'w1', array['s1'])", [
-      first,
-    ]);
-    const cancelling = b.query("select * from dacapo.request_cancel($1)", [
+    await a.query("select * from otra.suspend($1, 'w1', array['s1'])", [first]);
+    const cancelling = b.query("select * from otra.request_cancel($1)", [
       first,
     ]);
     await blockedOnLock();
     await a.query("commit");
     await cancelling;
     let { rows: after } = await pool.query(
-      "select status, cancel_requested_at from dacapo.executions where id = $1",
+      "select status, cancel_requested_at from otra.executions where id = $1",
       [first],
     );
     assert.equal(after[0].status, "pending"); // woken, will deliver on claim
@@ -442,18 +440,18 @@ test("cancel-vs-suspend race converges in both interleavings", async () => {
     // A separate queue so the leftover woken execution from interleaving 1
     // cannot be the one w2 claims.
     ({ rows: s } = await pool.query(
-      "select execution_id from dacapo.spawn('racer-2', '{}'::jsonb, 'race-q2')",
+      "select execution_id from otra.spawn('racer-2', '{}'::jsonb, 'race-q2')",
     ));
     const second = s[0].execution_id;
-    await pool.query("select * from dacapo.claim('race-q2', 'w2', 30, 1)");
+    await pool.query("select * from otra.claim('race-q2', 'w2', 30, 1)");
     await pool.query(
-      "select * from dacapo.create_sleep($1, 'w2', 's1', '$sleep', 3600)",
+      "select * from otra.create_sleep($1, 'w2', 's1', '$sleep', 3600)",
       [second],
     );
     await a.query("begin");
-    await a.query("select * from dacapo.request_cancel($1)", [second]);
+    await a.query("select * from otra.request_cancel($1)", [second]);
     const parking = b.query(
-      "select * from dacapo.suspend($1, 'w2', array['s1'])",
+      "select * from otra.suspend($1, 'w2', array['s1'])",
       [second],
     );
     await blockedOnLock();
@@ -462,7 +460,7 @@ test("cancel-vs-suspend race converges in both interleavings", async () => {
     assert.equal(parked[0].suspended, false);
     assert.equal(parked[0].cancel_requested, true);
     ({ rows: after } = await pool.query(
-      "select status from dacapo.executions where id = $1",
+      "select status from otra.executions where id = $1",
       [second],
     ));
     assert.equal(after[0].status, "running"); // never parked

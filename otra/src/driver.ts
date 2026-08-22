@@ -39,7 +39,7 @@ export type DriveOutcome =
     }
   /** A graceful cancel was delivered and the execution finalized. */
   | { type: "cancelled" }
-  /** The execution was killed out from under us (DC002); no compensation. */
+  /** The execution was killed out from under us (OT002); no compensation. */
   | { type: "killed" }
   /** Our claim was stolen (lease expired mid-flight); abandon quietly. */
   | { type: "lost" };
@@ -255,7 +255,7 @@ export async function driveOnce(
   try {
     return await driveLoop();
   } catch (err) {
-    // The worker lost its claim mid-drive: DC001 = stolen lease, DC002 =
+    // The worker lost its claim mid-drive: OT001 = stolen lease, OT002 =
     // killed by an operator.  Either way, abandon without further writes.
     if (isClaimLost(err)) return { type: "lost" };
     if (isKilled(err)) return { type: "killed" };
@@ -493,7 +493,7 @@ export async function driveOnce(
             resume = {
               type: "next",
               value: {
-                kind: "dacapo:handle",
+                kind: "otra:handle",
                 key,
                 executionId: recorded.childExecutionId!,
               },
@@ -523,7 +523,7 @@ export async function driveOnce(
           resume = {
             type: "next",
             value: {
-              kind: "dacapo:handle",
+              kind: "otra:handle",
               key,
               executionId: spawned.executionId,
             },
@@ -542,7 +542,7 @@ export async function driveOnce(
             resume = {
               type: "next",
               value: {
-                kind: "dacapo:handle",
+                kind: "otra:handle",
                 key,
                 executionId,
                 token: promiseToken(recorded.id!),
@@ -574,7 +574,7 @@ export async function driveOnce(
           resume = {
             type: "next",
             value: {
-              kind: "dacapo:handle",
+              kind: "otra:handle",
               key,
               executionId,
               token: promiseToken(created.id),

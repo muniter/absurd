@@ -16,7 +16,7 @@ import {
   type TaskOptions,
 } from "./types.ts";
 
-export interface DacapoOptions {
+export interface OtraOptions {
   /** Connection string, pg.Pool options, or an existing pool. */
   db?: string | pg.PoolConfig | pg.Pool;
   /** Default queue for tasks, spawns and workers. */
@@ -34,20 +34,20 @@ function isPool(db: unknown): db is pg.Pool {
   return typeof (db as { query?: unknown })?.query === "function";
 }
 
-export class Dacapo {
+export class Otra {
   readonly queue: string;
   readonly registry = new Map<string, RegisteredTask>();
   readonly db: Db;
   private readonly pool: Queryable;
   private readonly ownedPool: pg.Pool | null;
 
-  constructor(options: DacapoOptions = {}) {
+  constructor(options: OtraOptions = {}) {
     this.queue = options.queue ?? "default";
     const db =
       options.db ??
-      process.env.DACAPO_DATABASE_URL ??
+      process.env.OTRA_DATABASE_URL ??
       process.env.PGDATABASE ??
-      "postgresql://localhost/dacapo";
+      "postgresql://localhost/otra";
     if (isPool(db)) {
       this.pool = db;
       this.ownedPool = null;
@@ -225,7 +225,7 @@ export class Dacapo {
 
   /** Apply sql/schema.sql to the connected database (idempotent). */
   async applySchema(): Promise<void> {
-    await this.pool.query(Dacapo.schemaSql());
+    await this.pool.query(Otra.schemaSql());
   }
 
   static schemaPath(): string {
@@ -237,7 +237,7 @@ export class Dacapo {
   }
 
   static schemaSql(): string {
-    return fs.readFileSync(Dacapo.schemaPath(), "utf8");
+    return fs.readFileSync(Otra.schemaPath(), "utf8");
   }
 
   async close(): Promise<void> {

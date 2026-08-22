@@ -1,14 +1,14 @@
 import type * as pg from "pg";
 
 import {
-  DacapoError,
+  OtraError,
   type ErrorPayload,
   type ExecutionSnapshot,
   type JsonValue,
   type SpawnOptions,
 } from "./types.ts";
 
-/** The only database interface dacapo needs. */
+/** The only database interface otra needs. */
 export type Queryable = Pick<pg.Pool, "query">;
 
 export type PromiseKind =
@@ -34,18 +34,18 @@ export interface PromiseRow {
 }
 
 const TOKEN_PATTERN =
-  /^dcp_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+  /^otr_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /** Wrap a promise row id as the opaque token handed to the outside world. */
 export function promiseToken(promiseId: string): string {
-  return `dcp_${promiseId}`;
+  return `otr_${promiseId}`;
 }
 
 /** Parse a token back to a promise row id; loud on malformed input. */
 export function parsePromiseToken(token: string): string {
   const match = TOKEN_PATTERN.exec(token);
   if (match === null) {
-    throw new DacapoError(`invalid promise token: ${JSON.stringify(token)}`);
+    throw new OtraError(`invalid promise token: ${JSON.stringify(token)}`);
   }
   return match[1]!;
 }
@@ -80,24 +80,24 @@ function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
 }
 
 /**
- * True when an error is Postgres sqlstate DC001: the calling worker no
+ * True when an error is Postgres sqlstate OT001: the calling worker no
  * longer holds the claim on the execution (a zombie detecting its own
  * demise).  The driver maps this to a quiet "lost" outcome.
  */
 export function isClaimLost(err: unknown): boolean {
-  return (err as { code?: unknown })?.code === "DC001";
+  return (err as { code?: unknown })?.code === "OT001";
 }
 
 /**
- * True when an error is Postgres sqlstate DC002: the execution was killed
+ * True when an error is Postgres sqlstate OT002: the execution was killed
  * (an operator action, not a stolen claim). The driver reports "killed" and
  * runs no compensation -- no history write it made would be legal.
  */
 export function isKilled(err: unknown): boolean {
-  return (err as { code?: unknown })?.code === "DC002";
+  return (err as { code?: unknown })?.code === "OT002";
 }
 
-/** Thin, typed wrapper over the dacapo.* stored functions. */
+/** Thin, typed wrapper over the otra.* stored functions. */
 export class Db {
   private readonly client: Queryable;
 
@@ -118,7 +118,7 @@ export class Db {
     },
   ): Promise<{ executionId: string; created: boolean }> {
     const { rows } = await this.client.query(
-      `select execution_id, created from dacapo.spawn($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8)`,
+      `select execution_id, created from otra.spawn($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8)`,
       [
         functionName,
         toJson(params),
@@ -141,7 +141,7 @@ export class Db {
   ): Promise<ClaimedExecution[]> {
     const { rows } = await this.client.query(
       `select execution_id, function_name, params, attempt, max_attempts, cancel_requested
-         from dacapo.claim($1, $2, $3, $4)`,
+         from otra.claim($1, $2, $3, $4)`,
       [queue, workerId, claimSeconds, batchSize],
     );
     return rows.map((row: Record<string, unknown>) => ({
@@ -170,7 +170,7 @@ export class Db {
   async loadHistory(executionId: string): Promise<Map<string, PromiseRow>> {
     const { rows } = await this.client.query(
       `select id, key, label, kind, status, value, error, child_execution_id
-         from dacapo.load_history($1)`,
+         from otra.load_history($1)`,
       [executionId],
     );
     const history = new Map<string, PromiseRow>();
@@ -187,7 +187,7 @@ export class Db {
   ): Promise<Map<string, PromiseRow>> {
     const { rows } = await this.client.query(
       `select id, key, null as label, kind, status, value, error, child_execution_id
-         from dacapo.get_promises($1, $2)`,
+         from otra.get_promises($1, $2)`,
       [executionId, keys],
     );
     const result = new Map<string, PromiseRow>();
@@ -207,7 +207,7 @@ export class Db {
     claimSeconds: number,
   ): Promise<JsonValue> {
     const { rows } = await this.client.query(
-      `select dacapo.record_run($1, $2, $3, $4, $5::jsonb, $6) as value`,
+      `select otra.record_run($1, $2, $3, $4, $5::jsonb, $6) as value`,
       [executionId, workerId, key, label, toJson(value), claimSeconds],
     );
     return (rows[0].value ?? null) as JsonValue;
@@ -221,7 +221,7 @@ export class Db {
     seconds: number,
   ): Promise<{ status: PromiseStatus }> {
     const { rows } = await this.client.query(
-      `select status from dacapo.create_sleep($1, $2, $3, $4, $5)`,
+      `select status from otra.create_sleep($1, $2, $3, $4, $5)`,
       [executionId, workerId, key, label, seconds],
     );
     return { status: rows[0].status };
@@ -240,7 +240,7 @@ export class Db {
     error: ErrorPayload | null;
   }> {
     const { rows } = await this.client.query(
-      `select status, value, error from dacapo.create_event_wait($1, $2, $3, $4, $5, $6)`,
+      `select status, value, error from otra.create_event_wait($1, $2, $3, $4, $5, $6)`,
       [executionId, workerId, key, label, eventName, timeoutSeconds],
     );
     return {
@@ -256,7 +256,7 @@ export class Db {
     position: unknown,
   ): Promise<JsonValue> {
     const { rows } = await this.client.query(
-      `select dacapo.record_cancel($1, $2, $3::jsonb) as position`,
+      `select otra.record_cancel($1, $2, $3::jsonb) as position`,
       [executionId, workerId, toJson(position)],
     );
     return (rows[0].position ?? null) as JsonValue;
@@ -275,7 +275,7 @@ export class Db {
     error: ErrorPayload | null;
   }> {
     const { rows } = await this.client.query(
-      `select id, status, value, error from dacapo.create_external($1, $2, $3, $4, $5)`,
+      `select id, status, value, error from otra.create_external($1, $2, $3, $4, $5)`,
       [executionId, workerId, key, label, timeoutSeconds],
     );
     return {
@@ -288,7 +288,7 @@ export class Db {
 
   async resolvePromise(token: string, value: unknown): Promise<boolean> {
     const { rows } = await this.client.query(
-      `select dacapo.resolve_promise($1, $2::jsonb) as settled`,
+      `select otra.resolve_promise($1, $2::jsonb) as settled`,
       [parsePromiseToken(token), toJson(value)],
     );
     return rows[0].settled === true;
@@ -296,7 +296,7 @@ export class Db {
 
   async rejectPromise(token: string, error: ErrorPayload): Promise<boolean> {
     const { rows } = await this.client.query(
-      `select dacapo.reject_promise($1, $2::jsonb) as settled`,
+      `select otra.reject_promise($1, $2::jsonb) as settled`,
       [parsePromiseToken(token), toJson(error)],
     );
     return rows[0].settled === true;
@@ -308,7 +308,7 @@ export class Db {
     blockerKeys: string[],
   ): Promise<{ suspended: boolean; cancelRequested: boolean }> {
     const { rows } = await this.client.query(
-      `select suspended, cancel_requested from dacapo.suspend($1, $2, $3)`,
+      `select suspended, cancel_requested from otra.suspend($1, $2, $3)`,
       [executionId, workerId, blockerKeys],
     );
     return {
@@ -322,7 +322,7 @@ export class Db {
     workerId: string,
     result: unknown,
   ): Promise<void> {
-    await this.client.query(`select dacapo.complete($1, $2, $3::jsonb)`, [
+    await this.client.query(`select otra.complete($1, $2, $3::jsonb)`, [
       executionId,
       workerId,
       toJson(result),
@@ -340,7 +340,7 @@ export class Db {
     retryAt: Date | null;
   }> {
     const { rows } = await this.client.query(
-      `select applied, failed_permanently, retry_at from dacapo.fail_attempt($1, $2, $3::jsonb, $4)`,
+      `select applied, failed_permanently, retry_at from otra.fail_attempt($1, $2, $3::jsonb, $4)`,
       [executionId, workerId, toJson(error), retryable],
     );
     return {
@@ -356,7 +356,7 @@ export class Db {
     delaySeconds: number,
   ): Promise<boolean> {
     const { rows } = await this.client.query(
-      `select dacapo.defer($1, $2, $3) as deferred`,
+      `select otra.defer($1, $2, $3) as deferred`,
       [executionId, workerId, delaySeconds],
     );
     return rows[0].deferred;
@@ -368,7 +368,7 @@ export class Db {
     claimSeconds: number,
   ): Promise<{ held: boolean; cancelRequested: boolean }> {
     const { rows } = await this.client.query(
-      `select held, cancel_requested from dacapo.extend_claim($1, $2, $3)`,
+      `select held, cancel_requested from otra.extend_claim($1, $2, $3)`,
       [executionId, workerId, claimSeconds],
     );
     return {
@@ -383,7 +383,7 @@ export class Db {
     reason: string | null,
   ): Promise<Array<{ executionId: string; action: string }>> {
     const { rows } = await this.client.query(
-      `select execution_id, action from dacapo.request_cancel($1, $2, $3)`,
+      `select execution_id, action from otra.request_cancel($1, $2, $3)`,
       [executionId, cascade, reason],
     );
     return rows
@@ -400,7 +400,7 @@ export class Db {
     reason: string | null,
   ): Promise<number> {
     const { rows } = await this.client.query(
-      `select dacapo.kill($1, $2, $3) as killed`,
+      `select otra.kill($1, $2, $3) as killed`,
       [executionId, cascade, reason],
     );
     return rows[0].killed;
@@ -412,7 +412,7 @@ export class Db {
     error: ErrorPayload | null,
   ): Promise<boolean> {
     const { rows } = await this.client.query(
-      `select dacapo.finalize_cancelled($1, $2, $3::jsonb) as finalized`,
+      `select otra.finalize_cancelled($1, $2, $3::jsonb) as finalized`,
       [executionId, workerId, error === null ? null : toJson(error)],
     );
     return rows[0].finalized === true;
@@ -423,7 +423,7 @@ export class Db {
     name: string,
     payload: unknown,
   ): Promise<void> {
-    await this.client.query(`select dacapo.emit_event($1, $2, $3::jsonb)`, [
+    await this.client.query(`select otra.emit_event($1, $2, $3::jsonb)`, [
       queue,
       name,
       toJson(payload),
@@ -432,7 +432,7 @@ export class Db {
 
   async cancel(executionId: string): Promise<boolean> {
     const { rows } = await this.client.query(
-      `select dacapo.cancel($1) as cancelled`,
+      `select otra.cancel($1) as cancelled`,
       [executionId],
     );
     return rows[0].cancelled;
@@ -440,7 +440,7 @@ export class Db {
 
   async getExecution(executionId: string): Promise<ExecutionSnapshot | null> {
     const { rows } = await this.client.query(
-      `select * from dacapo.get_execution($1)`,
+      `select * from otra.get_execution($1)`,
       [executionId],
     );
     if (rows.length === 0) return null;

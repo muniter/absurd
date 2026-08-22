@@ -10,7 +10,7 @@ import { createTestEnv, type TestEnv } from "./helpers.ts";
 // Each comment cites the absurd commit that motivated the test.
 
 const DSN =
-  process.env.DACAPO_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
+  process.env.OTRA_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
 
 let env: TestEnv;
 beforeEach(async () => {
@@ -23,10 +23,10 @@ afterEach(async () => {
 /** Spawn + claim one execution for worker w1 and return its id. */
 async function claimedExecution(pool: pg.Pool, worker = "w1"): Promise<string> {
   const { rows: spawned } = await pool.query(
-    "select execution_id from dacapo.spawn('subject', '{}'::jsonb)",
+    "select execution_id from otra.spawn('subject', '{}'::jsonb)",
   );
   const { rows: claimed } = await pool.query(
-    "select execution_id from dacapo.claim('default', $1, 30, 1)",
+    "select execution_id from otra.claim('default', $1, 30, 1)",
     [worker],
   );
   assert.equal(claimed[0].execution_id, spawned[0].execution_id);
@@ -36,10 +36,10 @@ async function claimedExecution(pool: pg.Pool, worker = "w1"): Promise<string> {
 /** Steal w1's claim: expire it, sweep, wait out the backoff, claim as w2. */
 async function stealClaim(env: TestEnv, executionId: string): Promise<void> {
   await env.advance(31);
-  await env.pool.query("select * from dacapo.claim('default', 'w2', 30, 5)");
+  await env.pool.query("select * from otra.claim('default', 'w2', 30, 5)");
   await env.advance(2);
   const { rows } = await env.pool.query(
-    "select execution_id from dacapo.claim('default', 'w2', 30, 5)",
+    "select execution_id from otra.claim('default', 'w2', 30, 5)",
   );
   assert.equal(rows[0]?.execution_id, executionId);
 }
@@ -58,18 +58,18 @@ test("await/emit race cannot lose the wakeup (absurd bcde0df, #61)", async () =>
     // its pending promise when the emit lands.
     await a.query("begin");
     await a.query(
-      "select * from dacapo.create_event_wait($1, 'w1', 'e1', '$event', 'race-evt', null)",
+      "select * from otra.create_event_wait($1, 'w1', 'e1', '$event', 'race-evt', null)",
       [executionId],
     );
     const emit = b.query(
-      `select dacapo.emit_event('default', 'race-evt', '{"v": 1}'::jsonb)`,
+      `select otra.emit_event('default', 'race-evt', '{"v": 1}'::jsonb)`,
     );
     await new Promise((resolve) => setTimeout(resolve, 150));
     await a.query("commit");
     await emit;
 
     const { rows } = await pool.query(
-      "select status, value from dacapo.promises where execution_id = $1 and key = 'e1'",
+      "select status, value from otra.promises where execution_id = $1 and key = 'e1'",
       [executionId],
     );
     assert.equal(rows[0].status, "resolved");
@@ -88,13 +88,13 @@ test("a zombie worker cannot write checkpoints into a stolen history (absurd 2ec
   // w1 is now a zombie; its side-effect result must not enter the history.
   await assert.rejects(
     pool.query(
-      `select dacapo.record_run($1, 'w1', 'step', 'step', '"zombie-value"'::jsonb, 30)`,
+      `select otra.record_run($1, 'w1', 'step', 'step', '"zombie-value"'::jsonb, 30)`,
       [executionId],
     ),
-    (err: { code?: string }) => err.code === "DC001",
+    (err: { code?: string }) => err.code === "OT001",
   );
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.promises where execution_id = $1",
+    "select count(*)::int as n from otra.promises where execution_id = $1",
     [executionId],
   );
   assert.equal(rows[0].n, 0);
@@ -107,13 +107,13 @@ test("a zombie worker cannot spawn children for a stolen parent", async () => {
 
   await assert.rejects(
     pool.query(
-      "select * from dacapo.spawn('child-fn', '{}'::jsonb, 'default', '{}', $1, 'child-1', 'child-fn', 'w1')",
+      "select * from otra.spawn('child-fn', '{}'::jsonb, 'default', '{}', $1, 'child-1', 'child-fn', 'w1')",
       [executionId],
     ),
-    (err: { code?: string }) => err.code === "DC001",
+    (err: { code?: string }) => err.code === "OT001",
   );
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.executions where function_name = 'child-fn'",
+    "select count(*)::int as n from otra.executions where function_name = 'child-fn'",
   );
   assert.equal(rows[0].n, 0);
 });
@@ -123,33 +123,33 @@ test("retry strategies are validated at spawn time (absurd 866480d)", async () =
   // Negative base: would schedule retries in the past (zero-backoff loop).
   await assert.rejects(
     pool.query(
-      `select * from dacapo.spawn('t', null, 'default',
+      `select * from otra.spawn('t', null, 'default',
          '{"retry_strategy": {"kind": "fixed", "base_s": -60}}'::jsonb)`,
     ),
-    (err: { code?: string }) => err.code === "DC003",
+    (err: { code?: string }) => err.code === "OT003",
   );
   // Unknown kind.
   await assert.rejects(
     pool.query(
-      `select * from dacapo.spawn('t', null, 'default',
+      `select * from otra.spawn('t', null, 'default',
          '{"retry_strategy": {"kind": "fibonacci"}}'::jsonb)`,
     ),
-    (err: { code?: string }) => err.code === "DC003",
+    (err: { code?: string }) => err.code === "OT003",
   );
   // Not an object at all.
   await assert.rejects(
     pool.query(
-      `select * from dacapo.spawn('t', null, 'default',
+      `select * from otra.spawn('t', null, 'default',
          '{"retry_strategy": "garbage"}'::jsonb)`,
     ),
-    (err: { code?: string }) => err.code === "DC003",
+    (err: { code?: string }) => err.code === "OT003",
   );
 });
 
 test("backoff is hard-capped at one day regardless of max_s", async () => {
   const { pool } = env;
   const { rows } = await pool.query(
-    `select extract(epoch from dacapo._backoff(
+    `select extract(epoch from otra._backoff(
        '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 1000000}'::jsonb,
        100
      ))::int as seconds`,
@@ -162,7 +162,7 @@ test("a poisoned legacy retry strategy fails its task without wedging claim()", 
   const executionId = await claimedExecution(pool, "w1");
   // Simulate a legacy/corrupt row that predates spawn-time validation.
   await pool.query(
-    `update dacapo.executions
+    `update otra.executions
         set retry_strategy = '{"kind": "exponential", "base_s": "abc"}'::jsonb
       where id = $1`,
     [executionId],
@@ -171,9 +171,9 @@ test("a poisoned legacy retry strategy fails its task without wedging claim()", 
 
   // The sweep hits the poisoned row; claim() must survive (absurd's fix:
   // a bad strategy fails that task permanently, never blocks the queue).
-  await pool.query("select * from dacapo.claim('default', 'w2', 30, 5)");
+  await pool.query("select * from otra.claim('default', 'w2', 30, 5)");
   const { rows } = await pool.query(
-    "select status from dacapo.executions where id = $1",
+    "select status from otra.executions where id = $1",
     [executionId],
   );
   assert.equal(rows[0].status, "failed");
@@ -189,9 +189,9 @@ test("cleanup is bounded by a batch limit", async () => {
   await worker.drain();
 
   await env.advance(100 * 86400);
-  await pool.query("select dacapo.cleanup(interval '30 days', 2)");
+  await pool.query("select otra.cleanup(interval '30 days', 2)");
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.executions",
+    "select count(*)::int as n from otra.executions",
   );
   assert.equal(rows[0].n, 3);
 });
@@ -213,12 +213,12 @@ test("cleanup never deletes a tree with live descendants (fire-and-forget child)
   assert.equal((await app.getExecution(executionId))!.status, "completed");
 
   await env.advance(100 * 86400);
-  await pool.query("select dacapo.cleanup(interval '30 days', 100)");
+  await pool.query("select otra.cleanup(interval '30 days', 100)");
 
   // Parent finished 100 days ago, but its child is still suspended: the
   // whole tree must survive until the subtree is terminal.
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.executions",
+    "select count(*)::int as n from otra.executions",
   );
   assert.equal(rows[0].n, 2);
 });
@@ -226,8 +226,8 @@ test("cleanup never deletes a tree with live descendants (fire-and-forget child)
 test("claim rejects a non-positive lease", async () => {
   const { pool } = env;
   await assert.rejects(
-    pool.query("select * from dacapo.claim('default', 'w1', 0, 1)"),
-    (err: { code?: string }) => err.code === "DC003",
+    pool.query("select * from otra.claim('default', 'w1', 0, 1)"),
+    (err: { code?: string }) => err.code === "OT003",
   );
 });
 

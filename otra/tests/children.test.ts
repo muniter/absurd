@@ -36,7 +36,7 @@ test("parent suspends while awaiting a same-queue child, then resumes", async ()
   assert.equal(parked.status, "suspended");
 
   const { rows: children } = await pool.query(
-    "select id, parent_id, root_id, status from dacapo.executions where function_name = 'double'",
+    "select id, parent_id, root_id, status from otra.executions where function_name = 'double'",
   );
   assert.equal(children.length, 1);
   assert.equal(children[0].parent_id, executionId);
@@ -100,7 +100,7 @@ test("replay never duplicates children", async () => {
 
   assert.equal(await app.getResult(executionId), 1);
   const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.executions where function_name = 'once'",
+    "select count(*)::int as n from otra.executions where function_name = 'once'",
   );
   assert.equal(rows[0].n, 1);
   assert.equal(childRuns, 1);

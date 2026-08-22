@@ -1,5 +1,5 @@
 {
-  "name": "dacapo",
+  "name": "otra",
   "version": "0.1.0",
   "description": "Generator-based durable execution on Postgres, built on durable promises. From the top.",
   "license": "Apache-2.0",

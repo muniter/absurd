@@ -1,5 +1,5 @@
-export { Dacapo } from "./app.ts";
-export type { DacapoOptions, GetResultOptions } from "./app.ts";
+export { Otra } from "./app.ts";
+export type { OtraOptions, GetResultOptions } from "./app.ts";
 export { Ctx, parseDuration } from "./context.ts";
 export type { HandleResults } from "./context.ts";
 export {
@@ -17,7 +17,7 @@ export type { WorkerOptions } from "./worker.ts";
 export {
   CancelledError,
   ChildFailedError,
-  DacapoError,
+  OtraError,
   DeterminismViolationError,
   EventTimeoutError,
   ExecutionFailedError,

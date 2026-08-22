@@ -146,6 +146,11 @@ create table if not exists dacapo.promises (
   error              jsonb,
   wake_at            timestamptz,     -- sleep: resolve at; event: reject (timeout) at
   event_name         text,
+  -- Which cached event an event-wait consumed.  Lets a later wait on the
+  -- same name skip already-consumed retained payloads instead of instantly
+  -- re-delivering them (UUIDv7 ids order by real time, so this is monotonic
+  -- even under a frozen test clock).
+  consumed_event_id  uuid,
   child_execution_id uuid references dacapo.executions (id) on delete cascade,
   created_at         timestamptz not null default dacapo.now(),
   settled_at         timestamptz,
@@ -398,7 +403,7 @@ $$ language plpgsql;
 -- (p_parent/p_key given) this is idempotent across replays: the child promise
 -- acts as the memo, so re-running the parent never double-spawns.
 drop function if exists dacapo.spawn (text, jsonb, text, jsonb, uuid, text, text);
-create function dacapo.spawn (
+create or replace function dacapo.spawn (
   p_function text,
   p_params jsonb default null,
   p_queue text default 'default',
@@ -507,7 +512,7 @@ $$ language plpgsql;
 -- claims (crashed workers) are converted into failed attempts, all before
 -- claiming.  This keeps the system coordinator-free, like absurd.
 drop function if exists dacapo.claim (text, text, double precision, int);
-create function dacapo.claim (
+create or replace function dacapo.claim (
   p_queue text,
   p_worker text,
   p_claim_seconds double precision default 30,
@@ -624,7 +629,7 @@ $$ language plpgsql;
 -- Load the memoized promise history for replay.  The row id doubles as the
 -- external-settlement token for kind = 'external' promises.
 drop function if exists dacapo.load_history (uuid);
-create function dacapo.load_history (p_execution uuid)
+create or replace function dacapo.load_history (p_execution uuid)
 returns table (
   id uuid,
   key text,
@@ -676,7 +681,7 @@ $$ language plpgsql;
 
 -- Create (or fetch) a sleep-timer promise.
 drop function if exists dacapo.create_sleep (uuid, text, text, double precision);
-create function dacapo.create_sleep (
+create or replace function dacapo.create_sleep (
   p_execution uuid,
   p_worker text,
   p_key text,
@@ -699,7 +704,7 @@ $$ language plpgsql;
 -- emitted, the promise is born resolved -- this is what makes event waits
 -- race-free: emit-then-await and await-then-emit both work.
 drop function if exists dacapo.create_event_wait (uuid, text, text, text, double precision);
-create function dacapo.create_event_wait (
+create or replace function dacapo.create_event_wait (
   p_execution uuid,
   p_worker text,
   p_key text,
@@ -721,17 +726,29 @@ begin
     hashtextextended('dacapo:event:' || v_queue || ':' || p_event_name, 0));
   perform dacapo._assert_owner(p_execution, p_worker);
 
-  select ev.payload into v_cached
+  -- Retained-message lookup, minus what this execution already consumed:
+  -- a second wait on the same name must park for the NEXT emit, not replay
+  -- the payload the first wait already took (the stale re-delivery trap).
+  select ev.id, ev.payload into v_cached
     from dacapo.events ev
    where ev.queue = v_queue and ev.name = p_event_name
+     and ev.id > coalesce(
+       (select p2.consumed_event_id from dacapo.promises p2
+         where p2.execution_id = p_execution
+           and p2.kind = 'event' and p2.event_name = p_event_name
+           and p2.consumed_event_id is not null
+         order by p2.consumed_event_id desc
+         limit 1),
+       '00000000-0000-0000-0000-000000000000'::uuid)
    order by ev.created_at desc, ev.id desc
    limit 1;
 
   if found then
     insert into dacapo.promises
-      (execution_id, key, label, kind, status, value, event_name, settled_at)
+      (execution_id, key, label, kind, status, value, event_name,
+       consumed_event_id, settled_at)
     values (p_execution, p_key, p_label, 'event', 'resolved', v_cached.payload,
-            p_event_name, dacapo.now())
+            p_event_name, v_cached.id, dacapo.now())
     on conflict (execution_id, key) do nothing;
   else
     insert into dacapo.promises (execution_id, key, label, kind, event_name, wake_at)
@@ -820,7 +837,7 @@ $$ language plpgsql;
 -- Refresh the current status of a set of promises (used by the SDK right
 -- before deciding to suspend, and to fast-path awaits on stale history).
 drop function if exists dacapo.get_promises (uuid, text[]);
-create function dacapo.get_promises (p_execution uuid, p_keys text[])
+create or replace function dacapo.get_promises (p_execution uuid, p_keys text[])
 returns table (id uuid, key text, kind text, status text, value jsonb, error jsonb, child_execution_id uuid) as $$
   select p.id, p.key, p.kind, p.status, p.value, p.error, p.child_execution_id
     from dacapo.promises p
@@ -837,7 +854,7 @@ $$ language sql stable;
 -- refuse to suspend) or blocks until we commit (its conditional wake then
 -- sees status = 'suspended').  No lost wakeups either way.
 drop function if exists dacapo.suspend (uuid, text, text[]);
-create function dacapo.suspend (
+create or replace function dacapo.suspend (
   p_execution uuid,
   p_worker text,
   p_blocker_keys text[]
@@ -924,7 +941,7 @@ $$ language plpgsql;
 -- The unguarded _fail_attempt is reserved for the claim sweep, which selects
 -- the expired rows itself.
 drop function if exists dacapo.fail_attempt (uuid, text, jsonb, boolean);
-create function dacapo.fail_attempt (
+create or replace function dacapo.fail_attempt (
   p_execution uuid,
   p_worker text,
   p_error jsonb,
@@ -954,15 +971,19 @@ create or replace function dacapo.emit_event (
 ) returns void as $$
 declare
   v_owners uuid[];
+  v_event_id uuid;
 begin
   -- Counterpart of the lock in create_event_wait: see the comment there.
   perform pg_advisory_xact_lock(
     hashtextextended('dacapo:event:' || p_queue || ':' || p_name, 0));
-  insert into dacapo.events (queue, name, payload) values (p_queue, p_name, p_payload);
+  insert into dacapo.events (queue, name, payload)
+  values (p_queue, p_name, p_payload)
+  returning id into v_event_id;
 
   with woken as (
     update dacapo.promises p
-       set status = 'resolved', value = p_payload, settled_at = dacapo.now()
+       set status = 'resolved', value = p_payload,
+           consumed_event_id = v_event_id, settled_at = dacapo.now()
       from dacapo.executions e
      where p.execution_id = e.id
        and e.queue = p_queue
@@ -1001,7 +1022,7 @@ $$ language plpgsql;
 -- cancellation on the heartbeat response for the same reason): held = the
 -- claim is still ours, cancel_requested = a graceful cancel is pending.
 drop function if exists dacapo.extend_claim (uuid, text, double precision);
-create function dacapo.extend_claim (
+create or replace function dacapo.extend_claim (
   p_execution uuid,
   p_worker text,
   p_claim_seconds double precision default 30
@@ -1199,7 +1220,7 @@ end;
 $$ language plpgsql;
 
 drop function if exists dacapo.get_execution (uuid);
-create function dacapo.get_execution (p_execution uuid)
+create or replace function dacapo.get_execution (p_execution uuid)
 returns table (
   id uuid, queue text, function_name text, status text, attempt int,
   params jsonb, result jsonb, error jsonb,
@@ -1222,7 +1243,7 @@ $$ language sql stable;
 -- terminal: a completed parent may have fire-and-forget children still
 -- running, and the parent_id cascade would otherwise delete live work.
 drop function if exists dacapo.cleanup (interval);
-create function dacapo.cleanup (p_ttl interval, p_limit int default 1000) returns void as $$
+create or replace function dacapo.cleanup (p_ttl interval, p_limit int default 1000) returns void as $$
 begin
   delete from dacapo.executions e
    where e.id in (

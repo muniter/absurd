@@ -92,6 +92,35 @@ test("uncaught event timeout fails the execution without retries", async () => {
   assert.equal(snapshot.error?.name, "EventTimeoutError");
 });
 
+test("a second wait on the same event name does not re-consume the retained payload", async () => {
+  const { app } = env;
+  const seen: number[] = [];
+
+  // The scenario-6 trap from the Call and Response review: without a
+  // consumption guard, the second wait resolves instantly with the FIRST
+  // emit's retained payload -- a stale delivery, and in a loop, a hot loop.
+  const task = app.task("two-waits", function* (_params: null, ctx) {
+    const first = yield* ctx.waitForEvent<{ n: number }>("tick");
+    yield* ctx.run("record-first", () => seen.push(first.n));
+    const second = yield* ctx.waitForEvent<{ n: number }>("tick");
+    yield* ctx.run("record-second", () => seen.push(second.n));
+    return [first.n, second.n];
+  });
+
+  await app.emitEvent("tick", { n: 1 });
+  const { executionId } = await app.spawn(task, null);
+  const worker = app.createWorker({ workerId: "w1" });
+
+  await worker.tick(); // first wait consumes the retained {n: 1}...
+  // ...and the second wait must PARK, not replay the same payload.
+  assert.equal((await app.getExecution(executionId))!.status, "suspended");
+  assert.deepEqual(seen, [1]);
+
+  await app.emitEvent("tick", { n: 2 });
+  await worker.tick();
+  assert.deepEqual(await app.getResult(executionId), [1, 2]);
+});
+
 test("one event wakes every waiter on the queue", async () => {
   const { app } = env;
 

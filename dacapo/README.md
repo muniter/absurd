@@ -267,7 +267,10 @@ the order they'd matter:
 - Serialization is `JSON.stringify`, with all the absurd-inherited caveats
   (`undefined` → `null`, `Date` → string, no `Map`/`Set`/`BigInt`).
 - Event semantics are "retained message": awaiting a name resolves with the
-  most recently emitted payload (or the next one). Retained events expire
-  with `cleanup`'s TTL, so an await registered after that sees only future
-  emits. absurd instead chose immutable first-write-wins events; both are
-  coherent, but code migrating between the two should mind the difference.
+  most recently emitted payload (or the next one) **that this execution has
+  not already consumed** — a repeat wait on the same name parks for the next
+  emit instead of instantly replaying the stale payload. Retained events
+  expire with `cleanup`'s TTL, so an await registered after that sees only
+  future emits. absurd instead chose immutable first-write-wins events; both
+  are coherent, but code migrating between the two should mind the
+  difference.

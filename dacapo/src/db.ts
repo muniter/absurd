@@ -1,0 +1,299 @@
+import type * as pg from "pg";
+
+import type {
+  ErrorPayload,
+  ExecutionSnapshot,
+  JsonValue,
+  SpawnOptions,
+} from "./types.ts";
+
+/** The only database interface dacapo needs. */
+export type Queryable = Pick<pg.Pool, "query">;
+
+export type PromiseKind = "run" | "sleep" | "event" | "child";
+export type PromiseStatus = "pending" | "resolved" | "rejected";
+
+export interface PromiseRow {
+  key: string;
+  label: string;
+  kind: PromiseKind;
+  status: PromiseStatus;
+  value: JsonValue;
+  error: ErrorPayload | null;
+  childExecutionId: string | null;
+}
+
+export interface ClaimedExecution {
+  executionId: string;
+  functionName: string;
+  params: JsonValue;
+  attempt: number;
+  maxAttempts: number;
+}
+
+function toJson(value: unknown): string {
+  const encoded = JSON.stringify(value === undefined ? null : value);
+  // JSON.stringify still returns undefined for bare functions/symbols.
+  return encoded === undefined ? "null" : encoded;
+}
+
+function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
+  const opts: Record<string, unknown> = {};
+  if (options.maxAttempts !== undefined)
+    opts.max_attempts = options.maxAttempts;
+  if (options.retryStrategy !== undefined)
+    opts.retry_strategy = options.retryStrategy;
+  if (options.delaySeconds !== undefined) opts.delay_s = options.delaySeconds;
+  return opts;
+}
+
+/** Thin, typed wrapper over the dacapo.* stored functions. */
+export class Db {
+  private readonly client: Queryable;
+
+  constructor(client: Queryable) {
+    this.client = client;
+  }
+
+  async spawn(
+    functionName: string,
+    params: unknown,
+    queue: string,
+    options: SpawnOptions = {},
+    parent?: { executionId: string; key: string; label: string },
+  ): Promise<{ executionId: string; created: boolean }> {
+    const { rows } = await this.client.query(
+      `select execution_id, created from dacapo.spawn($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7)`,
+      [
+        functionName,
+        toJson(params),
+        queue,
+        toJson(normalizeSpawnOptions(options)),
+        parent?.executionId ?? null,
+        parent?.key ?? null,
+        parent?.label ?? null,
+      ],
+    );
+    return { executionId: rows[0].execution_id, created: rows[0].created };
+  }
+
+  async claim(
+    queue: string,
+    workerId: string,
+    claimSeconds: number,
+    batchSize: number,
+  ): Promise<ClaimedExecution[]> {
+    const { rows } = await this.client.query(
+      `select execution_id, function_name, params, attempt, max_attempts
+         from dacapo.claim($1, $2, $3, $4)`,
+      [queue, workerId, claimSeconds, batchSize],
+    );
+    return rows.map((row: Record<string, unknown>) => ({
+      executionId: row.execution_id as string,
+      functionName: row.function_name as string,
+      params: row.params as JsonValue,
+      attempt: row.attempt as number,
+      maxAttempts: row.max_attempts as number,
+    }));
+  }
+
+  private static rowToPromise(row: Record<string, unknown>): PromiseRow {
+    return {
+      key: row.key as string,
+      label: row.label as string,
+      kind: row.kind as PromiseKind,
+      status: row.status as PromiseStatus,
+      value: (row.value ?? null) as JsonValue,
+      error: (row.error ?? null) as ErrorPayload | null,
+      childExecutionId: (row.child_execution_id ?? null) as string | null,
+    };
+  }
+
+  async loadHistory(executionId: string): Promise<Map<string, PromiseRow>> {
+    const { rows } = await this.client.query(
+      `select key, label, kind, status, value, error, child_execution_id
+         from dacapo.load_history($1)`,
+      [executionId],
+    );
+    const history = new Map<string, PromiseRow>();
+    for (const row of rows) {
+      const promise = Db.rowToPromise(row);
+      history.set(promise.key, promise);
+    }
+    return history;
+  }
+
+  async getPromises(
+    executionId: string,
+    keys: string[],
+  ): Promise<Map<string, PromiseRow>> {
+    const { rows } = await this.client.query(
+      `select key, null as label, kind, status, value, error, child_execution_id
+         from dacapo.get_promises($1, $2)`,
+      [executionId, keys],
+    );
+    const result = new Map<string, PromiseRow>();
+    for (const row of rows) {
+      const promise = Db.rowToPromise(row);
+      result.set(promise.key, promise);
+    }
+    return result;
+  }
+
+  async recordRun(
+    executionId: string,
+    workerId: string,
+    key: string,
+    label: string,
+    value: unknown,
+    claimSeconds: number,
+  ): Promise<JsonValue> {
+    const { rows } = await this.client.query(
+      `select dacapo.record_run($1, $2, $3, $4, $5::jsonb, $6) as value`,
+      [executionId, workerId, key, label, toJson(value), claimSeconds],
+    );
+    return (rows[0].value ?? null) as JsonValue;
+  }
+
+  async createSleep(
+    executionId: string,
+    key: string,
+    label: string,
+    seconds: number,
+  ): Promise<{ status: PromiseStatus }> {
+    const { rows } = await this.client.query(
+      `select status from dacapo.create_sleep($1, $2, $3, $4)`,
+      [executionId, key, label, seconds],
+    );
+    return { status: rows[0].status };
+  }
+
+  async createEventWait(
+    executionId: string,
+    key: string,
+    label: string,
+    eventName: string,
+    timeoutSeconds: number | null,
+  ): Promise<{
+    status: PromiseStatus;
+    value: JsonValue;
+    error: ErrorPayload | null;
+  }> {
+    const { rows } = await this.client.query(
+      `select status, value, error from dacapo.create_event_wait($1, $2, $3, $4, $5)`,
+      [executionId, key, label, eventName, timeoutSeconds],
+    );
+    return {
+      status: rows[0].status,
+      value: (rows[0].value ?? null) as JsonValue,
+      error: (rows[0].error ?? null) as ErrorPayload | null,
+    };
+  }
+
+  async suspend(
+    executionId: string,
+    workerId: string,
+    blockerKeys: string[],
+  ): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.suspend($1, $2, $3) as suspended`,
+      [executionId, workerId, blockerKeys],
+    );
+    return rows[0].suspended;
+  }
+
+  async complete(
+    executionId: string,
+    workerId: string,
+    result: unknown,
+  ): Promise<void> {
+    await this.client.query(`select dacapo.complete($1, $2, $3::jsonb)`, [
+      executionId,
+      workerId,
+      toJson(result),
+    ]);
+  }
+
+  async failAttempt(
+    executionId: string,
+    workerId: string,
+    error: ErrorPayload,
+    retryable: boolean,
+  ): Promise<{ failedPermanently: boolean; retryAt: Date | null }> {
+    const { rows } = await this.client.query(
+      `select failed_permanently, retry_at from dacapo.fail_attempt($1, $2, $3::jsonb, $4)`,
+      [executionId, workerId, toJson(error), retryable],
+    );
+    return {
+      failedPermanently: rows[0]?.failed_permanently ?? false,
+      retryAt: rows[0]?.retry_at ?? null,
+    };
+  }
+
+  async defer(
+    executionId: string,
+    workerId: string,
+    delaySeconds: number,
+  ): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.defer($1, $2, $3) as deferred`,
+      [executionId, workerId, delaySeconds],
+    );
+    return rows[0].deferred;
+  }
+
+  async extendClaim(
+    executionId: string,
+    workerId: string,
+    claimSeconds: number,
+  ): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.extend_claim($1, $2, $3) as extended`,
+      [executionId, workerId, claimSeconds],
+    );
+    return rows[0].extended;
+  }
+
+  async emitEvent(
+    queue: string,
+    name: string,
+    payload: unknown,
+  ): Promise<void> {
+    await this.client.query(`select dacapo.emit_event($1, $2, $3::jsonb)`, [
+      queue,
+      name,
+      toJson(payload),
+    ]);
+  }
+
+  async cancel(executionId: string): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.cancel($1) as cancelled`,
+      [executionId],
+    );
+    return rows[0].cancelled;
+  }
+
+  async getExecution(executionId: string): Promise<ExecutionSnapshot | null> {
+    const { rows } = await this.client.query(
+      `select * from dacapo.get_execution($1)`,
+      [executionId],
+    );
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    return {
+      id: row.id,
+      queue: row.queue,
+      functionName: row.function_name,
+      status: row.status,
+      attempt: row.attempt,
+      params: row.params ?? null,
+      result: row.result ?? null,
+      error: row.error ?? null,
+      parentId: row.parent_id ?? null,
+      rootId: row.root_id ?? null,
+      createdAt: row.created_at,
+      finishedAt: row.finished_at ?? null,
+    };
+  }
+}

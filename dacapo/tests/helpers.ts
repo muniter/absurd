@@ -1,0 +1,47 @@
+import pg from "pg";
+
+import { Dacapo } from "../src/index.ts";
+
+/**
+ * The tests need a real Postgres.  Point DACAPO_TEST_DB at one, e.g.:
+ *   DACAPO_TEST_DB=postgres://postgres@127.0.0.1:5433/postgres npm test
+ * The dacapo schema in that database is dropped and recreated per test.
+ */
+const DSN =
+  process.env.DACAPO_TEST_DB ?? "postgres://postgres@127.0.0.1:5433/postgres";
+
+export interface TestEnv {
+  app: Dacapo;
+  pool: pg.Pool;
+  /** Freeze database time (all workers see it, across connections). */
+  setNow(when: string | Date): Promise<void>;
+  /** Advance frozen database time by this many seconds. */
+  advance(seconds: number): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function createTestEnv(queue = "default"): Promise<TestEnv> {
+  const pool = new pg.Pool({ connectionString: DSN, max: 4 });
+  await pool.query("drop schema if exists dacapo cascade");
+  const app = new Dacapo({ db: pool, queue });
+  await app.applySchema();
+  await pool.query("select dacapo.set_fake_now($1)", ["2026-01-01T00:00:00Z"]);
+  return {
+    app,
+    pool,
+    async setNow(when) {
+      await pool.query("select dacapo.set_fake_now($1)", [
+        when instanceof Date ? when.toISOString() : when,
+      ]);
+    },
+    async advance(seconds) {
+      await pool.query(
+        "select dacapo.advance_fake_now(make_interval(secs => $1))",
+        [seconds],
+      );
+    },
+    async close() {
+      await pool.end();
+    },
+  };
+}

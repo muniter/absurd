@@ -1,0 +1,205 @@
+# dacapo
+
+*Durable execution that plays again from the top.*
+
+dacapo is an experimental sibling of [absurd](../README.md): the same
+philosophy — all coordination logic lives in Postgres stored functions, the
+SDK stays thin — but rebuilt around **durable promises** and a
+**generator-based API**. It is TypeScript-only and self-contained in this
+directory (its own [`sql/schema.sql`](sql/schema.sql), its own SDK, its own
+tests).
+
+The design follows Jack Vanlightly's *Theory of Durable Execution* series,
+which is the best available explanation of the primitives involved:
+
+- [Demystifying Determinism in Durable Execution](https://jack-vanlightly.com/blog/2025/11/24/demystifying-determinism-in-durable-execution)
+- [The Durable Function Tree — Part 1](https://jack-vanlightly.com/blog/2025/12/4/the-durable-function-tree-part-1)
+- [The Durable Function Tree — Part 2](https://jack-vanlightly.com/blog/2025/12/4/the-durable-function-tree-part-2)
+- [The Three Durable Function Forms](https://jack-vanlightly.com/blog/2025/12/10/the-three-durable-function-forms)
+
+("Da capo" is the musical instruction to repeat from the beginning — which is
+exactly how recovery works here: re-execute from the top, fast-forwarding
+through memoized results.)
+
+## Why a second experiment?
+
+absurd works, but two of its design choices fight each other:
+
+1. **Suspension is a thrown exception.** `ctx.sleep()` and `ctx.awaitEvent()`
+   throw a `SuspendTask` sentinel that unwinds the handler's stack. Any user
+   `catch` block can accidentally swallow it, `finally` blocks run during a
+   suspension that will later resume, and the signal is meaningless across a
+   `Promise.all`.
+2. **There is no parent/child relationship.** Spawning a task from inside a
+   task is fire-and-forget; awaiting the child means busy-polling while
+   holding the worker's claim and concurrency slot — which deadlocks if the
+   child needs that same slot, so same-queue awaits are forbidden outright.
+
+Both problems have the same root: an `async` function cannot be paused from
+the outside, so suspension has to be smuggled through exceptions, and a
+waiting parent has to keep its stack alive on a worker.
+
+Generators dissolve this. A generator's body *only* advances when the driver
+calls `next()`. Every durable operation is a `yield`, so the driver — not
+user code — owns every await:
+
+- Suspension is simply *not calling `next()` again*. No exception, nothing
+  to swallow, no `finally` surprises.
+- When a parent awaits an unresolved child, the driver parks the execution
+  in Postgres and the worker moves on. The parent consumes **zero** resources
+  until the child settles — same queue, same worker, no deadlock possible.
+- Resumption is replay: re-run the generator from the top, injecting the
+  memoized result at each `yield`, until it either finishes or blocks again.
+
+## The model: everything is a durable promise
+
+Every suspension point in a task is a **durable promise**: a write-once
+register in Postgres, addressed by a deterministic key inside the owning
+execution's history. There are four kinds:
+
+| kind    | created by            | resolved by                                |
+| ------- | --------------------- | ------------------------------------------ |
+| `run`   | `ctx.run(label, fn)`  | the worker, immediately after running `fn` |
+| `sleep` | `ctx.sleep(duration)` | the claim sweep, when the timer is due     |
+| `event` | `ctx.waitForEvent(n)` | `emit_event` (or rejected on timeout)      |
+| `child` | `ctx.spawn(task, p)`  | the child execution completing or failing  |
+
+Executions form a tree through `child` promises. A failed child rejects the
+parent's promise; the parent sees a `ChildFailedError` at its `yield` — which
+it can catch — and failures stay contained to their branch, exactly as the
+durable-function-tree model prescribes.
+
+Promise keys are label-based (`step-name`, `step-name#2` for repeats), like
+absurd's checkpoints, so renaming a step orphans its old state rather than
+misreading it. Reusing a key with a *different shape* (a recorded `run`
+replayed as an event wait, say) is detected and fails the execution with a
+`DeterminismViolationError` instead of silently corrupting it.
+
+## Example
+
+```typescript
+import { Dacapo } from "dacapo";
+
+const app = new Dacapo({ db: process.env.DATABASE_URL, queue: "orders" });
+
+const processPayment = app.task("process-payment", function* (params: { amount: number }, ctx) {
+  return yield* ctx.run("charge", () => stripe.charges.create({ amount: params.amount }));
+});
+
+const orderFulfillment = app.task("order-fulfillment", function* (params: Order, ctx) {
+  // Real fan-out: children are independent executions on the same queue.
+  const payment = yield* ctx.spawn(processPayment, { amount: params.amount });
+  const inventory = yield* ctx.spawn(reserveInventory, { items: params.items });
+
+  // The parent suspends here -- zero worker footprint -- until both settle.
+  const [charge, stock] = yield* ctx.all([payment, inventory]);
+
+  // Suspend for up to 30 days awaiting the warehouse.
+  const shipment = yield* ctx.waitForEvent(`shipment.packed:${params.orderId}`, {
+    timeout: "30d",
+  });
+
+  yield* ctx.run("notify", () => sendEmail(params.email, shipment));
+  return { chargeId: charge.chargeId, tracking: shipment.trackingNumber };
+});
+
+await app.spawn(orderFulfillment, order);
+app.startWorker();
+```
+
+The complete runnable version is [`examples/order.ts`](examples/order.ts).
+
+### Context API
+
+Everything is consumed with `yield*`, which is what threads the result types
+through:
+
+- `ctx.run(label, fn)` — checkpoint a side effect; `fn` runs at most once per
+  recorded result. A throw fails the attempt and the task retries (recorded
+  steps are skipped on replay).
+- `ctx.sleep("5m")` — durable timer. Accepts `ms/s/m/h/d` strings or seconds.
+- `ctx.waitForEvent(name, { timeout? })` — suspend until the event is emitted
+  on this queue. Events are cached, so emit-then-await is race-free. On
+  timeout an `EventTimeoutError` is thrown *into* the task (catchable).
+- `ctx.spawn(task, params, opts?)` — start a child execution, get a
+  `DurableHandle`. Replay-safe: the child promise is the memo, so replays
+  never double-spawn.
+- `ctx.await(handle)` / `ctx.all([h1, h2, ...])` — redeem handles; suspends
+  if unresolved, throws `ChildFailedError` if the child failed permanently.
+- `ctx.call(task, params)` — `spawn` + `await` in one.
+- `ctx.now()`, `ctx.random()`, `ctx.uuid()` — deterministic-by-memoization
+  versions of the usual non-deterministic suspects.
+- `ctx.executionId`, `ctx.attempt`, `ctx.queue`.
+
+### Client API
+
+`app.task(nameOrOpts, handler)`, `app.spawn(task, params, opts?)`,
+`app.emitEvent(name, payload?)`, `app.getResult(id)`, `app.getExecution(id)`,
+`app.cancel(id)`, `app.createWorker()` / `app.startWorker()`,
+`app.applySchema()`.
+
+## How the pieces fit
+
+**Postgres owns**: spawning (idempotent under a parent promise key), claiming
+(with `FOR UPDATE SKIP LOCKED`), the timer sweep, event fan-out, suspension
+(atomic against concurrent resolution — no lost wakeups), retry scheduling
+with backoff, claim-expiry recovery, and result propagation up the tree. All
+of it inside [`sql/schema.sql`](sql/schema.sql); the SDK never issues SQL
+beyond `select * from dacapo.<function>(...)`.
+
+**The worker owns**: replaying generators. Claim a batch, drive each one:
+inject memoized results at each `yield`, execute the first unrecorded `run`
+(with a driver-owned heartbeat while `fn` is in flight — no more silent lease
+loss during a long step), and park the execution when it blocks on an
+unresolved remote promise.
+
+Three tables: `dacapo.executions` (the tree), `dacapo.promises` (the
+histories), `dacapo.events` (the cache). States:
+`pending → running → suspended/completed/failed/cancelled`. Retries are
+attempt-scoped like absurd: the *task* retries, checkpointed steps don't
+re-run.
+
+Two details worth stealing even if you throw the rest away:
+
+- `dacapo.suspend()` locks the execution row *before* checking whether any
+  blocker already settled, while resolvers lock promise-then-execution; the
+  race between "I'm going to sleep" and "your child just finished" therefore
+  always converges (refuse-to-suspend → immediate replay, or wake-after-park).
+- Waking on *any* promise resolution and letting the replay re-suspend if it
+  is still blocked keeps the SQL trivially correct; replay is cheap because
+  history injection is a single bulk load.
+
+## Testing
+
+Tests are plain `node:test` against a real Postgres, with database time
+frozen via `dacapo.set_fake_now()` (stored in a table, not a GUC, so every
+pooled connection sees the same fake clock — no `max: 1` workaround needed):
+
+```bash
+# any Postgres >= 14 works; tests drop/recreate the dacapo schema
+DACAPO_TEST_DB=postgres://postgres@127.0.0.1:5433/postgres npm test
+```
+
+The suite covers memoization across suspension, replay determinism, the
+determinism guard, same-queue parent/child, fan-out with `ctx.all`, child
+failure propagation (caught and uncaught), event caching/broadcast/timeouts,
+retry backoff and `maxAttempts`, non-retryable errors, and crash recovery
+through claim expiry.
+
+## Status and non-goals (for now)
+
+An experiment, not a product. Deliberately out of scope so far, roughly in
+the order they'd matter:
+
+- `LISTEN/NOTIFY`-driven wakeups (the SQL already emits `dacapo_wake`
+  notifications; the worker currently just polls).
+- A `race` combinator next to `all`.
+- Cancelling *running* executions (cancel currently applies to
+  pending/suspended ones) and cancellation cascading down the tree.
+- Vanlightly's other two function forms: this implements *stateless
+  functions* only — no sessions (external signals directed at one execution
+  are approximated by events, which broadcast per queue) and no actors.
+- Partitioning, per-queue tables, migrations, and the operational maturity
+  absurd has been accumulating.
+- Serialization is `JSON.stringify`, with all the absurd-inherited caveats
+  (`undefined` → `null`, `Date` → string, no `Map`/`Set`/`BigInt`).

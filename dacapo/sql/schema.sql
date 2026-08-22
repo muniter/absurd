@@ -149,7 +149,7 @@ create table if not exists dacapo.promises (
   child_execution_id uuid references dacapo.executions (id) on delete cascade,
   created_at         timestamptz not null default dacapo.now(),
   settled_at         timestamptz,
-  constraint promises_kind_check check (kind in ('run', 'sleep', 'event', 'child', 'external')),
+  constraint promises_kind_check check (kind in ('run', 'sleep', 'event', 'child', 'external', 'cancel')),
   constraint promises_status_check check (status in ('pending', 'resolved', 'rejected')),
   constraint promises_key_unique unique (execution_id, key)
 );
@@ -339,24 +339,6 @@ begin
     return;
   end if;
 
-  -- A failed attempt on an execution with a pending cancel finalizes to
-  -- 'cancelled' instead of retrying (or consuming attempts) -- this also
-  -- covers a worker dying mid-compensation, via the claim-expiry sweep.
-  if v_row.cancel_requested_at is not null then
-    update dacapo.executions
-       set status = 'cancelled',
-           claim_expires_at = null,
-           error = p_error,
-           finished_at = dacapo.now(),
-           updated_at = dacapo.now()
-     where id = p_execution;
-    perform dacapo._settle_child_promises(
-      p_execution, false, null,
-      jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled'));
-    return query select true, null::timestamptz;
-    return;
-  end if;
-
   if p_retryable and v_row.attempt + 1 < v_row.max_attempts then
     -- A poisoned strategy (legacy row predating spawn-time validation) must
     -- fail this execution, never wedge the caller: this runs inside claim()'s
@@ -370,6 +352,10 @@ begin
   end if;
 
   if v_retry_at is not null then
+    -- A retry with a pending cancel keeps the flag: on the next claim the
+    -- driver delivers (or, if '$cancel' is already journaled, re-delivers
+    -- at the recorded yield and resumes compensation).  This also covers a
+    -- worker dying mid-compensation, via the claim-expiry sweep.
     update dacapo.executions
        set status = 'pending',
            attempt = attempt + 1,
@@ -383,15 +369,22 @@ begin
   else
     -- claimed_by is deliberately kept on terminal rows: knowing which worker
     -- held the last lease is the forensic trail for double-execution hunts.
+    -- An execution with a pending cancel terminates as 'cancelled', never
+    -- 'failed': that is the outcome cancellation owns.
     update dacapo.executions
-       set status = 'failed',
+       set status = case when v_row.cancel_requested_at is not null
+                         then 'cancelled' else 'failed' end,
            attempt = attempt + 1,
            claim_expires_at = null,
            error = p_error,
            finished_at = dacapo.now(),
            updated_at = dacapo.now()
      where id = p_execution;
-    perform dacapo._settle_child_promises(p_execution, false, null, p_error);
+    perform dacapo._settle_child_promises(
+      p_execution, false, null,
+      case when v_row.cancel_requested_at is not null then
+        jsonb_build_object('name', 'CancelledError', 'message', 'execution was cancelled')
+      else p_error end);
     return query select true, null::timestamptz;
   end if;
 end;
@@ -862,7 +855,13 @@ begin
     return;
   end if;
 
-  if v_cancel is not null then
+  -- A pending cancel blocks parking only BEFORE delivery (the driver must
+  -- deliver instead).  Once the '$cancel' journal row exists, suspension is
+  -- legal again: that is what lets compensation call children and sleep.
+  if v_cancel is not null and not exists (
+    select 1 from dacapo.promises p2
+     where p2.execution_id = p_execution and p2.key = '$cancel'
+  ) then
     return query select false, true;
     return;
   end if;
@@ -894,6 +893,15 @@ create or replace function dacapo.complete (
   p_result jsonb
 ) returns void as $$
 begin
+  -- Insurance: once cancellation has been delivered (journaled as $cancel),
+  -- the only legal terminal transition is finalize_cancelled.
+  if exists (
+    select 1 from dacapo.promises p
+     where p.execution_id = p_execution and p.key = '$cancel'
+  ) then
+    raise exception 'execution % has a delivered cancellation; it can only finalize as cancelled',
+      p_execution;
+  end if;
   -- claimed_by survives on terminal rows as the forensic record of which
   -- worker finished the execution.
   update dacapo.executions
@@ -1133,6 +1141,30 @@ begin
     v_count := v_count + 1;
   end loop;
   return v_count;
+end;
+$$ language plpgsql;
+
+-- Journal the delivery of a graceful cancel: a promise row (kind 'cancel',
+-- key '$cancel') recording WHERE CancelledError was thrown into the
+-- generator, so compensation may suspend and every replay re-delivers at
+-- the same yield.  Write-once; returns the canonical recorded position
+-- (first write wins, e.g. across a crash between record and throw).
+create or replace function dacapo.record_cancel (
+  p_execution uuid,
+  p_worker text,
+  p_position jsonb
+) returns jsonb as $$
+declare
+  v_position jsonb;
+begin
+  perform dacapo._assert_owner(p_execution, p_worker);
+  insert into dacapo.promises (execution_id, key, label, kind, status, value, settled_at)
+  values (p_execution, '$cancel', '$cancel', 'cancel', 'resolved', p_position, dacapo.now())
+  on conflict (execution_id, key) do nothing;
+  select p.value into v_position
+    from dacapo.promises p
+   where p.execution_id = p_execution and p.key = '$cancel';
+  return v_position;
 end;
 $$ language plpgsql;
 

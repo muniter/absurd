@@ -11,7 +11,13 @@ import {
 /** The only database interface dacapo needs. */
 export type Queryable = Pick<pg.Pool, "query">;
 
-export type PromiseKind = "run" | "sleep" | "event" | "child" | "external";
+export type PromiseKind =
+  | "run"
+  | "sleep"
+  | "event"
+  | "child"
+  | "external"
+  | "cancel";
 export type PromiseStatus = "pending" | "resolved" | "rejected";
 
 export interface PromiseRow {
@@ -242,6 +248,18 @@ export class Db {
       value: (rows[0].value ?? null) as JsonValue,
       error: (rows[0].error ?? null) as ErrorPayload | null,
     };
+  }
+
+  async recordCancel(
+    executionId: string,
+    workerId: string,
+    position: unknown,
+  ): Promise<JsonValue> {
+    const { rows } = await this.client.query(
+      `select dacapo.record_cancel($1, $2, $3::jsonb) as position`,
+      [executionId, workerId, toJson(position)],
+    );
+    return (rows[0].position ?? null) as JsonValue;
   }
 
   async createExternal(

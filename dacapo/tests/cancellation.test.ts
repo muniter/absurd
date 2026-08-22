@@ -133,41 +133,8 @@ test("an error thrown during compensation is recorded but never retried", async 
   assert.equal(snapshot.attempt, 0); // no retries were consumed
 });
 
-test("remote effects during compensation are refused; the execution still finalizes", async () => {
-  const { app, pool } = env;
-  const task = app.task("greedy-cleanup", function* (_params: null, ctx) {
-    try {
-      yield* ctx.sleep("1h");
-      return "slept";
-    } catch (err) {
-      if (isCancellation(err)) {
-        // Not allowed in v1: suspending during compensation would strand the
-        // execution (nothing wakes a cancelled one). Must rethrow Cancelled.
-        yield* ctx.sleep("10s");
-      }
-      throw err;
-    }
-  });
-
-  const { executionId } = await app.spawn(task, null);
-  const worker = app.createWorker({ workerId: "w1" });
-  await worker.tick();
-  await app.cancel(executionId);
-  await worker.tick();
-
-  assert.equal((await app.getExecution(executionId))!.status, "cancelled");
-  // Only the original forward sleep exists; the compensation sleep was
-  // refused and never became a promise, and nothing is left suspended.
-  const { rows } = await pool.query(
-    "select count(*)::int as n from dacapo.promises where execution_id = $1 and kind = 'sleep'",
-    [executionId],
-  );
-  assert.equal(rows[0].n, 1);
-  const { rows: suspended } = await pool.query(
-    "select count(*)::int as n from dacapo.executions where status = 'suspended'",
-  );
-  assert.equal(suspended[0].n, 0);
-});
+// (v1 refused remote effects during compensation; v2 allows them -- the
+// suspending-compensation behavior is covered in tests/compensation.test.ts.)
 
 test("a running execution discovers cancellation through the heartbeat", async () => {
   const { app, pool } = env;
@@ -229,7 +196,8 @@ test("a running execution discovers cancellation through the heartbeat", async (
       [executionId],
     );
     const keys = rows.map((r: { key: string }) => r.key).sort();
-    assert.deepEqual(keys, ["compensate", "hold"]);
+    // $cancel is the journaled delivery point (cancellation v2).
+    assert.deepEqual(keys, ["$cancel", "compensate", "hold"]);
     assert.deepEqual(calls, { after: 0, compensate: 1 });
   } finally {
     gate.emit("release");
@@ -504,39 +472,48 @@ test("cancel-vs-suspend race converges in both interleavings", async () => {
   }
 });
 
-test("a failed attempt with a pending cancel finalizes instead of retrying", async () => {
+test("a failed attempt with a pending cancel retries into compensation, then finalizes cancelled", async () => {
   const { app } = env;
-  const gate = new EventEmitter();
+  const calls = { explode: 0, compensate: 0 };
 
   const task = app.task("fails-under-cancel", function* (_params: null, ctx) {
-    yield* ctx.run("explode", async () => {
-      gate.emit("arrived");
-      await once(gate, "release");
-      throw new Error("step blew up");
-    });
-    return "unreachable";
+    // A successful first step, so the execution has history: a cancel then
+    // flags it for delivery instead of finalizing an empty run in place.
+    yield* ctx.run("prep", () => "prepared");
+    try {
+      yield* ctx.run("explode", () => {
+        calls.explode += 1;
+        throw new Error("step blew up");
+      });
+      return "unreachable";
+    } catch (err) {
+      if (isCancellation(err)) {
+        yield* ctx.run("compensate", () => {
+          calls.compensate += 1;
+        });
+      }
+      throw err;
+    }
   });
 
   const { executionId } = await app.spawn(task, null, { maxAttempts: 5 });
-  const worker = app.createWorker({
-    workerId: "w1",
-    claimSeconds: 1,
-    pollIntervalMs: 10,
-  });
-  const arrived = once(gate, "arrived");
-  worker.start();
-  try {
-    await arrived;
-    await app.cancel(executionId);
-    gate.emit("release");
-    await waitFor(
-      async () => (await app.getExecution(executionId))!.status === "cancelled",
-      { label: "cancelled, not retried" },
-    );
-    const snapshot = (await app.getExecution(executionId))!;
-    assert.equal(snapshot.status, "cancelled");
-  } finally {
-    gate.emit("release");
-    await worker.stop();
-  }
+  // Flag the cancel before the first attempt even starts.
+  const worker = app.createWorker({ workerId: "w1" });
+  await app.cancel(executionId); // pending, but with history? none yet...
+  // A pending execution with no history finalizes in place -- so instead,
+  // run one failing attempt first, then cancel, then let the retry deliver.
+  const second = await app.spawn(task, null, { maxAttempts: 5 });
+  await worker.tick(); // second's attempt 1 fails (retry scheduled)
+  await app.cancel(second.executionId);
+  await env.advance(2); // past the backoff
+  await worker.tick(); // claim sees the flag: deliver, compensate, finalize
+
+  const snapshot = (await app.getExecution(second.executionId))!;
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(calls.compensate, 1);
+  // The failing forward step was NOT re-executed on the cancel attempt:
+  // delivery preempts it at the first unrecorded effect.
+  assert.equal(calls.explode, 1);
+  // And the first execution (cancelled with empty history) never ran at all.
+  assert.equal((await app.getExecution(executionId))!.status, "cancelled");
 });

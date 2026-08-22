@@ -24,8 +24,6 @@ export interface DriveOptions {
   queue: string;
   workerId: string;
   claimSeconds: number;
-  /** Compensation budget after a cancel is delivered (default claimSeconds). */
-  cancelGraceSeconds?: number;
 }
 
 export type DriveOutcome =
@@ -54,8 +52,8 @@ const EFFECT_KINDS = {
   external: "external",
 } as const;
 
-/** Re-deliveries of CancelledError before we give up on compensation. */
-const MAX_CANCEL_DELIVERIES = 10;
+/** Where a graceful cancel was delivered, journaled in the $cancel row. */
+type CancelPosition = { key: string } | { await: string[] };
 
 type Resume =
   | { type: "next"; value: unknown }
@@ -110,7 +108,6 @@ export async function driveOnce(
 ): Promise<DriveOutcome> {
   const { executionId } = claimed;
   const { workerId, claimSeconds, queue } = options;
-  const graceMs = (options.cancelGraceSeconds ?? claimSeconds) * 1000;
 
   const history = await db.loadHistory(executionId);
   const labelCounts = new Map<string, number>();
@@ -144,8 +141,6 @@ export async function driveOnce(
   let cancelPending = false;
   let cancelDelivered = false;
   let shielded = 0;
-  let deliveries = 0;
-  let graceDeadline: number | null = null;
 
   const markCancelPending = (): void => {
     if (cancelPending) return;
@@ -155,26 +150,51 @@ export async function driveOnce(
   };
   if (claimed.cancelRequested) markCancelPending();
 
-  const shouldDeliver = (): boolean =>
-    cancelPending && !cancelDelivered && shielded === 0;
+  // A journaled $cancel row means delivery already happened on an earlier
+  // attempt: this drive is a compensation replay, and CancelledError must be
+  // re-thrown at the recorded yield -- never re-derived, so a forward
+  // promise that settles after cancellation can't divert the replay back
+  // onto the forward path.
+  const cancelRow = history.get("$cancel");
+  const journaledDelivery = cancelRow !== undefined;
+  let pendingReplayPosition: CancelPosition | null = null;
+  if (cancelRow !== undefined) {
+    markCancelPending();
+    pendingReplayPosition = cancelRow.value as unknown as CancelPosition;
+  }
 
-  const deliverCancel = (): Resume => {
+  const shouldDeliver = (): boolean =>
+    cancelPending &&
+    !cancelDelivered &&
+    shielded === 0 &&
+    pendingReplayPosition === null;
+
+  const matchesKeyed = (key: string): boolean =>
+    !cancelDelivered &&
+    pendingReplayPosition !== null &&
+    (pendingReplayPosition as { key?: unknown }).key === key;
+
+  const matchesAwait = (handleKeys: string[]): boolean => {
+    if (cancelDelivered || pendingReplayPosition === null) return false;
+    const at = (pendingReplayPosition as { await?: unknown }).await;
+    if (!Array.isArray(at)) return false;
+    const sorted = [...handleKeys].sort();
+    return at.length === sorted.length && at.every((k, i) => k === sorted[i]);
+  };
+
+  /** Re-deliver at the journaled position during a compensation replay. */
+  const deliverReplay = (): Resume => {
     cancelDelivered = true;
-    deliveries += 1;
-    graceDeadline = Date.now() + graceMs;
+    pendingReplayPosition = null;
     return { type: "throw", error: new CancelledError() };
   };
 
-  /** Post-delivery remote effect: rethrow, or null when the cap is spent. */
-  const redeliver = (): Resume | null => {
-    deliveries += 1;
-    if (deliveries > MAX_CANCEL_DELIVERIES) return null;
-    return {
-      type: "throw",
-      error: new CancelledError(
-        "remote effects (sleep/spawn/event/await) are not allowed during cancellation",
-      ),
-    };
+  /** First delivery: journal the position BEFORE throwing, so a crash after
+   *  this write re-delivers at the same yield on replay. */
+  const deliverFresh = async (position: CancelPosition): Promise<Resume> => {
+    await db.recordCancel(executionId, workerId, position);
+    cancelDelivered = true;
+    return { type: "throw", error: new CancelledError() };
   };
 
   const gen = registered.handler(claimed.params as never, ctx);
@@ -252,6 +272,7 @@ export async function driveOnce(
   /** Park on the blockers, or deliver a just-discovered cancel instead. */
   async function suspendOrDeliver(
     blockerKeys: string[],
+    position: CancelPosition,
   ): Promise<DriveOutcome | null> {
     const { suspended, cancelRequested } = await db.suspend(
       executionId,
@@ -262,7 +283,7 @@ export async function driveOnce(
     if (cancelRequested && !cancelDelivered) {
       // Cancel landed between our last check and the park: deliver in place.
       markCancelPending();
-      resume = deliverCancel();
+      resume = await deliverFresh(position);
       return null;
     }
     return { type: "redrive" };
@@ -270,16 +291,6 @@ export async function driveOnce(
 
   async function driveLoop(): Promise<DriveOutcome> {
     while (true) {
-      // Compensation budget: past the grace window (or the re-delivery cap)
-      // we stop driving and finalize; the generator is abandoned.
-      if (
-        cancelDelivered &&
-        graceDeadline !== null &&
-        Date.now() > graceDeadline
-      ) {
-        return finalizeCancelled(null);
-      }
-
       const injected = resume.type === "throw" ? resume.error : null;
       let step: IteratorResult<Effect, unknown>;
       try {
@@ -288,7 +299,7 @@ export async function driveOnce(
             ? gen.next(resume.value)
             : gen.throw(resume.error);
       } catch (err) {
-        if (cancelDelivered) {
+        if (cancelDelivered || journaledDelivery) {
           // The engine owns the outcome after delivery: rethrown Cancelled
           // finalizes clean; any other error is recorded but never retried.
           return finalizeCancelled(
@@ -305,7 +316,8 @@ export async function driveOnce(
       }
 
       if (step.done) {
-        if (cancelDelivered) return finalizeCancelled(null);
+        if (cancelDelivered || journaledDelivery)
+          return finalizeCancelled(null);
         try {
           await db.complete(executionId, workerId, step.value);
         } catch (err) {
@@ -325,6 +337,10 @@ export async function driveOnce(
       switch (effect.type) {
         case "run": {
           const key = keyFor(effect.label);
+          if (matchesKeyed(key)) {
+            resume = deliverReplay();
+            break;
+          }
           const recorded = checkRecorded(key, effect);
           if (recorded !== undefined) {
             // Runs are only ever recorded resolved.
@@ -332,17 +348,19 @@ export async function driveOnce(
             break;
           }
           if (shouldDeliver()) {
-            resume = deliverCancel();
+            resume = await deliverFresh({ key });
             break;
           }
           // Executes both before delivery and after it: post-delivery local
           // runs ARE the compensation, and they checkpoint normally because
           // the execution is still 'running' and the claim is still ours.
+          // A failing compensation step goes through the normal retry path;
+          // the SQL keeps the cancel flag, and the retry replays back into
+          // the compensation via the journaled delivery point.
           let value: unknown;
           try {
             value = await effect.fn();
           } catch (err) {
-            if (cancelDelivered) return finalizeCancelled(serializeError(err));
             const retryable = classifyRetryable(err, null);
             return reportFailedAttempt(serializeError(err), retryable);
           }
@@ -369,19 +387,17 @@ export async function driveOnce(
 
         case "sleep": {
           const key = keyFor(effect.label);
+          if (matchesKeyed(key)) {
+            resume = deliverReplay();
+            break;
+          }
           let recorded = checkRecorded(key, effect);
           if (recorded !== undefined && recorded.status === "resolved") {
             resume = { type: "next", value: undefined };
             break;
           }
           if (shouldDeliver()) {
-            resume = deliverCancel();
-            break;
-          }
-          if (cancelDelivered) {
-            const next = redeliver();
-            if (next === null) return finalizeCancelled(null);
-            resume = next;
+            resume = await deliverFresh({ key });
             break;
           }
           if (recorded === undefined) {
@@ -407,13 +423,17 @@ export async function driveOnce(
               break;
             }
           }
-          const outcome = await suspendOrDeliver([key]);
+          const outcome = await suspendOrDeliver([key], { key });
           if (outcome !== null) return outcome;
           break;
         }
 
         case "event": {
           const key = keyFor(effect.label);
+          if (matchesKeyed(key)) {
+            resume = deliverReplay();
+            break;
+          }
           let recorded = checkRecorded(key, effect);
           if (recorded !== undefined && recorded.status === "resolved") {
             resume = { type: "next", value: recorded.value };
@@ -426,13 +446,7 @@ export async function driveOnce(
             break;
           }
           if (shouldDeliver()) {
-            resume = deliverCancel();
-            break;
-          }
-          if (cancelDelivered) {
-            const next = redeliver();
-            if (next === null) return finalizeCancelled(null);
-            resume = next;
+            resume = await deliverFresh({ key });
             break;
           }
           if (recorded === undefined) {
@@ -463,13 +477,17 @@ export async function driveOnce(
               break;
             }
           }
-          const outcome = await suspendOrDeliver([key]);
+          const outcome = await suspendOrDeliver([key], { key });
           if (outcome !== null) return outcome;
           break;
         }
 
         case "spawn": {
           const key = keyFor(effect.label);
+          if (matchesKeyed(key)) {
+            resume = deliverReplay();
+            break;
+          }
           const recorded = checkRecorded(key, effect);
           if (recorded !== undefined) {
             resume = {
@@ -483,13 +501,7 @@ export async function driveOnce(
             break;
           }
           if (shouldDeliver()) {
-            resume = deliverCancel();
-            break;
-          }
-          if (cancelDelivered) {
-            const next = redeliver();
-            if (next === null) return finalizeCancelled(null);
-            resume = next;
+            resume = await deliverFresh({ key });
             break;
           }
           const spawned = await db.spawn(
@@ -521,6 +533,10 @@ export async function driveOnce(
 
         case "external": {
           const key = keyFor(effect.label);
+          if (matchesKeyed(key)) {
+            resume = deliverReplay();
+            break;
+          }
           const recorded = checkRecorded(key, effect);
           if (recorded !== undefined) {
             resume = {
@@ -535,13 +551,7 @@ export async function driveOnce(
             break;
           }
           if (shouldDeliver()) {
-            resume = deliverCancel();
-            break;
-          }
-          if (cancelDelivered) {
-            const next = redeliver();
-            if (next === null) return finalizeCancelled(null);
-            resume = next;
+            resume = await deliverFresh({ key });
             break;
           }
           const created = await db.createExternal(
@@ -588,6 +598,14 @@ export async function driveOnce(
             rows.push(row);
           }
 
+          // Journaled delivery point takes precedence over everything --
+          // even a forward promise that settled after cancellation.
+          const awaitKeys = effect.handles.map((h) => h.key);
+          if (matchesAwait(awaitKeys)) {
+            resume = deliverReplay();
+            break;
+          }
+
           // Child promises settle out-of-band, so our snapshot may be stale;
           // refresh the still-pending ones before deciding to park.
           const staleKeys = rows
@@ -612,17 +630,15 @@ export async function driveOnce(
           }
           const pending = rows.filter((r) => r.status === "pending");
           if (pending.length > 0) {
+            const position: CancelPosition = { await: [...awaitKeys].sort() };
             if (shouldDeliver()) {
-              resume = deliverCancel();
+              resume = await deliverFresh(position);
               break;
             }
-            if (cancelDelivered) {
-              const next = redeliver();
-              if (next === null) return finalizeCancelled(null);
-              resume = next;
-              break;
-            }
-            const outcome = await suspendOrDeliver(pending.map((r) => r.key));
+            const outcome = await suspendOrDeliver(
+              pending.map((r) => r.key),
+              position,
+            );
             if (outcome !== null) return outcome;
             break;
           }

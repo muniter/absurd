@@ -1,8 +1,10 @@
 # Cancelling running executions: survey and design
 
-Status: **v1 implemented** (see the cancellation section of the README and
-tests/cancellation.test.ts); v2 items below remain future work. This
-documents how production
+Status: **v1 and v2 core implemented** — suspending compensation via the
+journaled `$cancel` delivery-point row landed without needing a `cancelling`
+status (the flag column + journal row carry the state; see
+tests/compensation.test.ts). Remaining tiers: leaf-first finalization,
+preemptible runs, pause/resume. This documents how production
 durable-execution engines handle cancellation of running executions, and the
 design dacapo should adopt. Compiled from primary sources (official docs,
 SDK source, design blogs) in Aug 2026.

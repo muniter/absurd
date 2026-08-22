@@ -169,13 +169,19 @@ Two verbs, following every production engine surveyed in
   delivered as a catchable `CancelledError` thrown into the generator at the
   first effect needing new work. Compensation in plain `catch`/`finally` may
   run `ctx.run` steps that **checkpoint normally** — no `nonCancellable`
-  wrapper, dacapo's ergonomic edge over Temporal TS. Remote effects (sleep,
-  spawn, event, await) are refused during compensation, and however the
-  generator ends the engine finalizes to `cancelled` — catching and
-  returning normally never yields `completed` (Temporal's documented
-  footgun, closed). Cascades down the tree by default; children spawned with
-  `onParentCancel: 'detach'` are exempt. Test with `isCancellation(err)` —
-  also true for an awaited child that was cancelled.
+  wrapper, dacapo's ergonomic edge over Temporal TS. Compensation may even
+  **suspend**: call durable children (`ctx.call(refundTask, …)`), sleep, or
+  wait — delivery is journaled as a promise row (kind `cancel`, key
+  `$cancel`) recording *where* the CancelledError was thrown, so every
+  replay re-delivers at the same yield even if the forward promise settles
+  later, and a crashed or failed compensation retries from its own
+  checkpoints. However the generator ends, the engine finalizes to
+  `cancelled` — catching and returning normally never yields `completed`
+  (Temporal's documented footgun, closed), and exhausted compensation
+  retries finalize as `cancelled`, never `failed`. Cascades down the tree by
+  default; children spawned with `onParentCancel: 'detach'` are exempt.
+  Test with `isCancellation(err)` — also true for an awaited child that was
+  cancelled.
 - `app.kill(id, { cascade, reason })` — **immediate**, no compensation. The
   driving worker discovers sqlstate `DC002` at its next history write and
   abandons (reported as `killed`, distinct from a stolen claim's `DC001`).
@@ -250,9 +256,9 @@ the order they'd matter:
 - `LISTEN/NOTIFY`-driven wakeups (the SQL already emits `dacapo_wake`
   notifications; the worker currently just polls).
 - A `race` combinator next to `all`.
-- Cancellation v2: compensation that can *suspend* (needs a `cancelling`
-  status and a durable delivery-point record), leaf-first finalization,
-  preemptible runs — see docs/cancellation-design.md.
+- Cancellation, remaining tiers: leaf-first finalization (a parent waits for
+  descendants before compensating), preemptible runs, operator
+  pause/resume — see docs/cancellation-design.md.
 - Vanlightly's other two function forms: this implements *stateless
   functions* only — no sessions (external signals directed at one execution
   are approximated by events, which broadcast per queue) and no actors.

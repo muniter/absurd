@@ -91,6 +91,16 @@ export function isDurableHandle(value: unknown): value is DurableHandle {
   );
 }
 
+/**
+ * A handle to an externally-settleable promise (from `ctx.promise`), plus
+ * the opaque token (`dcp_...`) the task hands to the outside world so that
+ * `app.resolvePromise` / `app.rejectPromise` can settle exactly this one.
+ * Redeemed like any other handle, with `ctx.await` / `ctx.all`.
+ */
+export interface ExternalPromise<R = unknown> extends DurableHandle<R> {
+  readonly token: string;
+}
+
 // ---------------------------------------------------------------------------
 // Effects: the values yielded by durable functions to the driver.
 // ---------------------------------------------------------------------------
@@ -129,6 +139,13 @@ export interface AwaitEffect {
   single: boolean;
 }
 
+/** Creates an externally-settleable promise (ctx.promise). */
+export interface ExternalEffect {
+  type: "external";
+  label: string;
+  timeoutSeconds: number | null;
+}
+
 /** Enters/exits a ctx.uninterruptible section (defers cancel delivery). */
 export interface ShieldEffect {
   type: "shield";
@@ -140,6 +157,7 @@ export type Effect =
   | SleepEffect
   | EventEffect
   | SpawnEffect
+  | ExternalEffect
   | AwaitEffect
   | ShieldEffect;
 
@@ -230,8 +248,16 @@ export class ChildFailedError extends DacapoError {
   }
 }
 
+/** A durable wait timed out. Catchable inside the durable function. */
+export class TimeoutError extends DacapoError {
+  constructor(message: string) {
+    super(message);
+    this.name = "TimeoutError";
+  }
+}
+
 /** An event wait timed out. Catchable inside the durable function. */
-export class EventTimeoutError extends DacapoError {
+export class EventTimeoutError extends TimeoutError {
   constructor(message: string) {
     super(message);
     this.name = "EventTimeoutError";

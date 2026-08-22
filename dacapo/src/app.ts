@@ -108,6 +108,24 @@ export class Dacapo {
     return { executionId: spawned.executionId };
   }
 
+  /**
+   * Resolve one external promise by its token (from `ctx.promise`), waking
+   * the execution awaiting it. Write-once: returns false if it was already
+   * settled (or the token names anything other than an external promise).
+   */
+  async resolvePromise(token: string, value: unknown): Promise<boolean> {
+    return this.db.resolvePromise(token, value);
+  }
+
+  /** Reject one external promise by its token; the await throws, catchably. */
+  async rejectPromise(
+    token: string,
+    error: string | { message: string; name?: string },
+  ): Promise<boolean> {
+    const payload = typeof error === "string" ? { message: error } : error;
+    return this.db.rejectPromise(token, payload);
+  }
+
   /** Emit an event, resolving every pending wait for it on the queue. */
   async emitEvent(
     name: string,

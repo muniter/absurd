@@ -149,7 +149,7 @@ create table if not exists dacapo.promises (
   child_execution_id uuid references dacapo.executions (id) on delete cascade,
   created_at         timestamptz not null default dacapo.now(),
   settled_at         timestamptz,
-  constraint promises_kind_check check (kind in ('run', 'sleep', 'event', 'child')),
+  constraint promises_kind_check check (kind in ('run', 'sleep', 'event', 'child', 'external')),
   constraint promises_status_check check (status in ('pending', 'resolved', 'rejected')),
   constraint promises_key_unique unique (execution_id, key)
 );
@@ -563,12 +563,12 @@ begin
   select array_agg(distinct fired.execution_id) into v_woken from fired;
   perform dacapo._wake(v_woken);
 
-  -- 2. reject timed-out event waits
+  -- 2. reject timed-out event waits and external promises
   with due as (
     select p.id
       from dacapo.promises p
       join dacapo.executions e on e.id = p.execution_id
-     where p.kind = 'event' and p.status = 'pending'
+     where p.kind in ('event', 'external') and p.status = 'pending'
        and p.wake_at is not null and p.wake_at <= v_now
        and e.queue = p_queue
      order by p.wake_at
@@ -577,8 +577,14 @@ begin
   ), timed_out as (
     update dacapo.promises p
        set status = 'rejected',
-           error = jsonb_build_object('name', 'EventTimeoutError',
-                                      'message', 'timed out waiting for event ' || p.event_name),
+           error = case
+             when p.kind = 'event' then
+               jsonb_build_object('name', 'EventTimeoutError',
+                                  'message', 'timed out waiting for event ' || p.event_name)
+             else
+               jsonb_build_object('name', 'TimeoutError',
+                                  'message', 'timed out waiting for external promise "' || p.label || '"')
+           end,
            settled_at = v_now
      where p.id in (select due.id from due)
     returning p.execution_id
@@ -622,9 +628,12 @@ begin
 end;
 $$ language plpgsql;
 
--- Load the memoized promise history for replay.
-create or replace function dacapo.load_history (p_execution uuid)
+-- Load the memoized promise history for replay.  The row id doubles as the
+-- external-settlement token for kind = 'external' promises.
+drop function if exists dacapo.load_history (uuid);
+create function dacapo.load_history (p_execution uuid)
 returns table (
+  id uuid,
   key text,
   label text,
   kind text,
@@ -633,7 +642,7 @@ returns table (
   error jsonb,
   child_execution_id uuid
 ) as $$
-  select p.key, p.label, p.kind, p.status, p.value, p.error, p.child_execution_id
+  select p.id, p.key, p.label, p.kind, p.status, p.value, p.error, p.child_execution_id
     from dacapo.promises p
    where p.execution_id = p_execution
    order by p.created_at, p.id;
@@ -746,11 +755,81 @@ begin
 end;
 $$ language plpgsql;
 
+-- Create (or fetch) an externally-settleable promise (kind 'external').
+-- Its row id is the settlement token the task hands to the outside world;
+-- app.resolvePromise / rejectPromise settle it by that id.  Optional
+-- timeout rides the same wake_at rejection sweep as event waits.
+create or replace function dacapo.create_external (
+  p_execution uuid,
+  p_worker text,
+  p_key text,
+  p_label text,
+  p_timeout_seconds double precision default null
+) returns table (id uuid, status text, value jsonb, error jsonb) as $$
+begin
+  perform dacapo._assert_owner(p_execution, p_worker);
+  insert into dacapo.promises (execution_id, key, label, kind, wake_at)
+  values (p_execution, p_key, p_label, 'external',
+          case when p_timeout_seconds is null then null
+               else dacapo.now() + make_interval(secs => p_timeout_seconds) end)
+  on conflict (execution_id, key) do nothing;
+  return query
+    select p.id, p.status, p.value, p.error
+      from dacapo.promises p
+     where p.execution_id = p_execution and p.key = p_key;
+end;
+$$ language plpgsql;
+
+-- Settle an external promise by its token (row id), from regular code.
+-- Write-once: an already-settled promise returns false, as does any id that
+-- is not an external promise -- outside code may only settle promises the
+-- owning task explicitly handed out.  Lock order matches every other
+-- resolver: promise row first, execution row second (via _wake), so the
+-- suspend race protocol applies unchanged.
+create or replace function dacapo.resolve_promise (
+  p_id uuid,
+  p_value jsonb
+) returns boolean as $$
+declare
+  v_owner uuid;
+begin
+  update dacapo.promises p
+     set status = 'resolved', value = p_value, settled_at = dacapo.now()
+   where p.id = p_id and p.kind = 'external' and p.status = 'pending'
+  returning p.execution_id into v_owner;
+  if not found then
+    return false;
+  end if;
+  perform dacapo._wake(array[v_owner]);
+  return true;
+end;
+$$ language plpgsql;
+
+create or replace function dacapo.reject_promise (
+  p_id uuid,
+  p_error jsonb
+) returns boolean as $$
+declare
+  v_owner uuid;
+begin
+  update dacapo.promises p
+     set status = 'rejected', error = p_error, settled_at = dacapo.now()
+   where p.id = p_id and p.kind = 'external' and p.status = 'pending'
+  returning p.execution_id into v_owner;
+  if not found then
+    return false;
+  end if;
+  perform dacapo._wake(array[v_owner]);
+  return true;
+end;
+$$ language plpgsql;
+
 -- Refresh the current status of a set of promises (used by the SDK right
 -- before deciding to suspend, and to fast-path awaits on stale history).
-create or replace function dacapo.get_promises (p_execution uuid, p_keys text[])
-returns table (key text, kind text, status text, value jsonb, error jsonb, child_execution_id uuid) as $$
-  select p.key, p.kind, p.status, p.value, p.error, p.child_execution_id
+drop function if exists dacapo.get_promises (uuid, text[]);
+create function dacapo.get_promises (p_execution uuid, p_keys text[])
+returns table (id uuid, key text, kind text, status text, value jsonb, error jsonb, child_execution_id uuid) as $$
+  select p.id, p.key, p.kind, p.status, p.value, p.error, p.child_execution_id
     from dacapo.promises p
    where p.execution_id = p_execution and p.key = any (p_keys);
 $$ language sql stable;

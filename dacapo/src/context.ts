@@ -2,6 +2,7 @@ import {
   CancelledError,
   type DurableHandle,
   type Effect,
+  type ExternalPromise,
   type JsonValue,
   type Op,
   type SpawnOptions,
@@ -154,6 +155,26 @@ export class Ctx {
       taskName,
       params,
       options: spawnOptions,
+    });
+  }
+
+  /**
+   * Create an externally-settleable durable promise.  Returns a normal
+   * handle (redeem with `ctx.await` / `ctx.all`) plus an opaque token
+   * (`dcp_...`) to hand to the outside world; regular code settles exactly
+   * this promise with `app.resolvePromise(token, value)` or
+   * `app.rejectPromise(token, error)`.  With a timeout, the await throws a
+   * catchable `TimeoutError` instead of waiting forever.
+   */
+  promise<T = JsonValue>(
+    label = "$promise",
+    options: { timeout?: number | string } = {},
+  ): Op<ExternalPromise<T>> {
+    return op({
+      type: "external",
+      label,
+      timeoutSeconds:
+        options.timeout === undefined ? null : parseDuration(options.timeout),
     });
   }
 

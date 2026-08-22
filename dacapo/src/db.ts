@@ -1,19 +1,23 @@
 import type * as pg from "pg";
 
-import type {
-  ErrorPayload,
-  ExecutionSnapshot,
-  JsonValue,
-  SpawnOptions,
+import {
+  DacapoError,
+  type ErrorPayload,
+  type ExecutionSnapshot,
+  type JsonValue,
+  type SpawnOptions,
 } from "./types.ts";
 
 /** The only database interface dacapo needs. */
 export type Queryable = Pick<pg.Pool, "query">;
 
-export type PromiseKind = "run" | "sleep" | "event" | "child";
+export type PromiseKind = "run" | "sleep" | "event" | "child" | "external";
 export type PromiseStatus = "pending" | "resolved" | "rejected";
 
 export interface PromiseRow {
+  /** Row id (set on rows loaded from the database); doubles as the
+   *  settlement token for kind 'external'. */
+  id?: string;
   key: string;
   label: string;
   kind: PromiseKind;
@@ -21,6 +25,23 @@ export interface PromiseRow {
   value: JsonValue;
   error: ErrorPayload | null;
   childExecutionId: string | null;
+}
+
+const TOKEN_PATTERN =
+  /^dcp_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/** Wrap a promise row id as the opaque token handed to the outside world. */
+export function promiseToken(promiseId: string): string {
+  return `dcp_${promiseId}`;
+}
+
+/** Parse a token back to a promise row id; loud on malformed input. */
+export function parsePromiseToken(token: string): string {
+  const match = TOKEN_PATTERN.exec(token);
+  if (match === null) {
+    throw new DacapoError(`invalid promise token: ${JSON.stringify(token)}`);
+  }
+  return match[1]!;
 }
 
 export interface ClaimedExecution {
@@ -129,6 +150,7 @@ export class Db {
 
   private static rowToPromise(row: Record<string, unknown>): PromiseRow {
     return {
+      id: row.id as string,
       key: row.key as string,
       label: row.label as string,
       kind: row.kind as PromiseKind,
@@ -141,7 +163,7 @@ export class Db {
 
   async loadHistory(executionId: string): Promise<Map<string, PromiseRow>> {
     const { rows } = await this.client.query(
-      `select key, label, kind, status, value, error, child_execution_id
+      `select id, key, label, kind, status, value, error, child_execution_id
          from dacapo.load_history($1)`,
       [executionId],
     );
@@ -158,7 +180,7 @@ export class Db {
     keys: string[],
   ): Promise<Map<string, PromiseRow>> {
     const { rows } = await this.client.query(
-      `select key, null as label, kind, status, value, error, child_execution_id
+      `select id, key, null as label, kind, status, value, error, child_execution_id
          from dacapo.get_promises($1, $2)`,
       [executionId, keys],
     );
@@ -220,6 +242,46 @@ export class Db {
       value: (rows[0].value ?? null) as JsonValue,
       error: (rows[0].error ?? null) as ErrorPayload | null,
     };
+  }
+
+  async createExternal(
+    executionId: string,
+    workerId: string,
+    key: string,
+    label: string,
+    timeoutSeconds: number | null,
+  ): Promise<{
+    id: string;
+    status: PromiseStatus;
+    value: JsonValue;
+    error: ErrorPayload | null;
+  }> {
+    const { rows } = await this.client.query(
+      `select id, status, value, error from dacapo.create_external($1, $2, $3, $4, $5)`,
+      [executionId, workerId, key, label, timeoutSeconds],
+    );
+    return {
+      id: rows[0].id,
+      status: rows[0].status,
+      value: (rows[0].value ?? null) as JsonValue,
+      error: (rows[0].error ?? null) as ErrorPayload | null,
+    };
+  }
+
+  async resolvePromise(token: string, value: unknown): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.resolve_promise($1, $2::jsonb) as settled`,
+      [parsePromiseToken(token), toJson(value)],
+    );
+    return rows[0].settled === true;
+  }
+
+  async rejectPromise(token: string, error: ErrorPayload): Promise<boolean> {
+    const { rows } = await this.client.query(
+      `select dacapo.reject_promise($1, $2::jsonb) as settled`,
+      [parsePromiseToken(token), toJson(error)],
+    );
+    return rows[0].settled === true;
   }
 
   async suspend(

@@ -2,7 +2,13 @@ export { Dacapo } from "./app.ts";
 export type { DacapoOptions, GetResultOptions } from "./app.ts";
 export { Ctx, parseDuration } from "./context.ts";
 export type { HandleResults } from "./context.ts";
-export { Db, isClaimLost, isKilled } from "./db.ts";
+export {
+  Db,
+  isClaimLost,
+  isKilled,
+  parsePromiseToken,
+  promiseToken,
+} from "./db.ts";
 export type { ClaimedExecution, PromiseRow, Queryable } from "./db.ts";
 export { driveOnce } from "./driver.ts";
 export type { DriveOptions, DriveOutcome } from "./driver.ts";
@@ -16,6 +22,7 @@ export {
   EventTimeoutError,
   ExecutionFailedError,
   TaskError,
+  TimeoutError,
   isCancellation,
   isDurableHandle,
   serializeError,
@@ -23,6 +30,7 @@ export {
 export type {
   DurableHandle,
   Effect,
+  ExternalPromise,
   ErrorPayload,
   ExecutionSnapshot,
   ExecutionStatus,

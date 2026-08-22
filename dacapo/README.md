@@ -57,12 +57,13 @@ Every suspension point in a task is a **durable promise**: a write-once
 register in Postgres, addressed by a deterministic key inside the owning
 execution's history. There are four kinds:
 
-| kind    | created by            | resolved by                                |
-| ------- | --------------------- | ------------------------------------------ |
-| `run`   | `ctx.run(label, fn)`  | the worker, immediately after running `fn` |
-| `sleep` | `ctx.sleep(duration)` | the claim sweep, when the timer is due     |
-| `event` | `ctx.waitForEvent(n)` | `emit_event` (or rejected on timeout)      |
-| `child` | `ctx.spawn(task, p)`  | the child execution completing or failing  |
+| kind       | created by            | resolved by                                 |
+| ---------- | --------------------- | ------------------------------------------- |
+| `run`      | `ctx.run(label, fn)`  | the worker, immediately after running `fn`  |
+| `sleep`    | `ctx.sleep(duration)` | the claim sweep, when the timer is due      |
+| `event`    | `ctx.waitForEvent(n)` | `emit_event` (or rejected on timeout)       |
+| `child`    | `ctx.spawn(task, p)`  | the child execution completing or failing   |
+| `external` | `ctx.promise(label?)` | outside code, by token (or timeout rejects) |
 
 Executions form a tree through `child` promises. A failed child rejects the
 parent's promise; the parent sees a `ChildFailedError` at its `yield` — which
@@ -124,6 +125,13 @@ through:
 - `ctx.spawn(task, params, opts?)` — start a child execution, get a
   `DurableHandle`. Replay-safe: the child promise is the memo, so replays
   never double-spawn.
+- `ctx.promise(label?, { timeout? })` — create an externally-settleable
+  promise: a normal handle plus an opaque token (`dcp_...`) to hand to the
+  outside world (an approval link, a webhook correlation id). Regular code
+  settles exactly that promise with `app.resolvePromise(token, value)` /
+  `app.rejectPromise(token, error)` — write-once, waking the suspended
+  execution through the same race-free path events use. With a `timeout`,
+  the await throws a catchable `TimeoutError` instead of waiting forever.
 - `ctx.await(handle)` / `ctx.all([h1, h2, ...])` — redeem handles; suspends
   if unresolved, throws `ChildFailedError` if the child failed permanently.
 - `ctx.call(task, params)` — `spawn` + `await` in one.
@@ -138,9 +146,10 @@ through:
 ### Client API
 
 `app.task(nameOrOpts, handler)`, `app.spawn(task, params, opts?)`,
-`app.emitEvent(name, payload?)`, `app.getResult(id)`, `app.getExecution(id)`,
-`app.cancel(id)`, `app.createWorker()` / `app.startWorker()`,
-`app.applySchema()`.
+`app.emitEvent(name, payload?)`, `app.resolvePromise(token, value)` /
+`app.rejectPromise(token, error)`, `app.getResult(id)`,
+`app.getExecution(id)`, `app.cancel(id)`, `app.kill(id)`,
+`app.createWorker()` / `app.startWorker()`, `app.applySchema()`.
 
 Top-level spawns accept an `idempotencyKey` (at-most-one execution per
 `(queue, key)`, race-safe), protecting the API boundary against double

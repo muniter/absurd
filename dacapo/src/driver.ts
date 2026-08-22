@@ -2,6 +2,7 @@ import { Ctx } from "./context.ts";
 import {
   isClaimLost,
   isKilled,
+  promiseToken,
   type ClaimedExecution,
   type Db,
   type PromiseRow,
@@ -11,6 +12,7 @@ import {
   ChildFailedError,
   DeterminismViolationError,
   EventTimeoutError,
+  TimeoutError,
   serializeError,
   type AwaitEffect,
   type Effect,
@@ -49,6 +51,7 @@ const EFFECT_KINDS = {
   sleep: "sleep",
   event: "event",
   spawn: "child",
+  external: "external",
 } as const;
 
 /** Re-deliveries of CancelledError before we give up on compensation. */
@@ -75,6 +78,9 @@ function rejectionToError(row: PromiseRow): Error {
   }
   if (payload.name === "EventTimeoutError") {
     return new EventTimeoutError(payload.message);
+  }
+  if (payload.name === "TimeoutError") {
+    return new TimeoutError(payload.message);
   }
   const err = new Error(payload.message);
   err.name = payload.name ?? "Error";
@@ -508,6 +514,60 @@ export async function driveOnce(
               kind: "dacapo:handle",
               key,
               executionId: spawned.executionId,
+            },
+          };
+          break;
+        }
+
+        case "external": {
+          const key = keyFor(effect.label);
+          const recorded = checkRecorded(key, effect);
+          if (recorded !== undefined) {
+            resume = {
+              type: "next",
+              value: {
+                kind: "dacapo:handle",
+                key,
+                executionId,
+                token: promiseToken(recorded.id!),
+              },
+            };
+            break;
+          }
+          if (shouldDeliver()) {
+            resume = deliverCancel();
+            break;
+          }
+          if (cancelDelivered) {
+            const next = redeliver();
+            if (next === null) return finalizeCancelled(null);
+            resume = next;
+            break;
+          }
+          const created = await db.createExternal(
+            executionId,
+            workerId,
+            key,
+            effect.label,
+            effect.timeoutSeconds,
+          );
+          history.set(key, {
+            id: created.id,
+            key,
+            label: effect.label,
+            kind: "external",
+            status: created.status,
+            value: created.value,
+            error: created.error,
+            childExecutionId: null,
+          });
+          resume = {
+            type: "next",
+            value: {
+              kind: "dacapo:handle",
+              key,
+              executionId,
+              token: promiseToken(created.id),
             },
           };
           break;

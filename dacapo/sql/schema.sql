@@ -170,6 +170,25 @@ create index if not exists events_lookup_idx
 -- internal helpers
 ------------------------------------------------------------------------------
 
+-- Raise DC001 unless the worker currently holds the claim on the execution.
+-- Guards every history write: a zombie worker whose lease was reaped must
+-- not inject side-effect results, timers, event waits, or children into an
+-- execution another worker now owns (absurd's AB002 lesson).  Takes the
+-- execution row lock, so callers write under it.
+create or replace function dacapo._assert_owner (p_execution uuid, p_worker text) returns void as $$
+declare
+  v_status text;
+  v_claimed_by text;
+begin
+  select status, claimed_by into v_status, v_claimed_by
+    from dacapo.executions where id = p_execution for update;
+  if not found or v_status <> 'running' or v_claimed_by is distinct from p_worker then
+    raise exception 'worker % no longer holds the claim on execution %', p_worker, p_execution
+      using errcode = 'DC001';
+  end if;
+end;
+$$ language plpgsql;
+
 -- Wake suspended executions (any-resolution wakes; replay re-suspends if the
 -- generator is still blocked, which is cheap and race-free).
 create or replace function dacapo._wake (p_execution_ids uuid[]) returns void as $$
@@ -222,21 +241,58 @@ begin
 end;
 $$ language plpgsql;
 
+-- Compute (and validate) the retry backoff.  Validation raises DC003 so
+-- spawn can reject a bad strategy up front instead of letting it poison the
+-- claim sweep later (absurd's retry_delay_seconds lesson, commit 866480d).
+-- Delays are hard-capped at one day no matter what the strategy asks for.
 create or replace function dacapo._backoff (p_strategy jsonb, p_attempt int) returns interval as $$
 declare
-  v_kind text := coalesce(p_strategy ->> 'kind', 'exponential');
-  v_base double precision := coalesce((p_strategy ->> 'base_s')::double precision, 1);
-  v_factor double precision := coalesce((p_strategy ->> 'factor')::double precision, 2);
-  v_max double precision := coalesce((p_strategy ->> 'max_s')::double precision, 300);
+  v_kind text;
+  v_base double precision;
+  v_factor double precision;
+  v_max double precision;
   v_delay double precision;
 begin
-  v_max := greatest(v_max, 0);
+  if p_strategy is null or jsonb_typeof(p_strategy) <> 'object' then
+    raise exception 'retry_strategy must be a JSON object'
+      using errcode = 'DC003';
+  end if;
+  v_kind := coalesce(p_strategy ->> 'kind', 'exponential');
+  if v_kind not in ('fixed', 'exponential') then
+    raise exception 'unknown retry strategy kind: %', v_kind
+      using errcode = 'DC003';
+  end if;
+  begin
+    v_base := coalesce((p_strategy ->> 'base_s')::double precision, 1);
+    v_factor := coalesce((p_strategy ->> 'factor')::double precision, 2);
+    v_max := coalesce((p_strategy ->> 'max_s')::double precision, 300);
+  exception when others then
+    raise exception 'retry_strategy has non-numeric fields'
+      using errcode = 'DC003';
+  end;
+  -- Comparisons are written so that NaN fails them too.
+  if not (v_base >= 0 and v_base <= 86400) then
+    raise exception 'retry_strategy base_s must be within [0, 86400]'
+      using errcode = 'DC003';
+  end if;
+  if not (v_factor >= 1 and v_factor <= 1000) then
+    raise exception 'retry_strategy factor must be within [1, 1000]'
+      using errcode = 'DC003';
+  end if;
+  if not (v_max >= 0) then
+    raise exception 'retry_strategy max_s must be >= 0'
+      using errcode = 'DC003';
+  end if;
+  v_max := least(v_max, 86400);
+  if v_max = 0 then
+    return interval '0';
+  end if;
+
   if v_kind = 'fixed' then
     v_delay := v_base;
-  elsif v_base <= 0 or v_max <= 0 then
-    v_delay := 0;
-  elsif v_factor > 1
-    and ln(v_base) + greatest(p_attempt - 1, 0) * ln(v_factor) >= ln(v_max) then
+  elsif v_base = 0 or v_factor = 1 then
+    v_delay := v_base;
+  elsif ln(v_base) + greatest(p_attempt - 1, 0) * ln(v_factor) >= ln(v_max) then
     -- Saturate before calling power(): float8 power() raises "value out of
     -- range" long before the least() cap could apply (absurd hit this same
     -- overflow in retry_delay_seconds).
@@ -267,7 +323,18 @@ begin
   end if;
 
   if p_retryable and v_row.attempt + 1 < v_row.max_attempts then
-    v_retry_at := dacapo.now() + dacapo._backoff(v_row.retry_strategy, v_row.attempt + 1);
+    -- A poisoned strategy (legacy row predating spawn-time validation) must
+    -- fail this execution, never wedge the caller: this runs inside claim()'s
+    -- sweep, where an uncaught error would block the whole queue's workers
+    -- (absurd's lesson from retry_delay validation).
+    begin
+      v_retry_at := dacapo.now() + dacapo._backoff(v_row.retry_strategy, v_row.attempt + 1);
+    exception when others then
+      v_retry_at := null;
+    end;
+  end if;
+
+  if v_retry_at is not null then
     update dacapo.executions
        set status = 'pending',
            attempt = attempt + 1,
@@ -279,10 +346,11 @@ begin
      where id = p_execution;
     return query select false, v_retry_at;
   else
+    -- claimed_by is deliberately kept on terminal rows: knowing which worker
+    -- held the last lease is the forensic trail for double-execution hunts.
     update dacapo.executions
        set status = 'failed',
            attempt = attempt + 1,
-           claimed_by = null,
            claim_expires_at = null,
            error = p_error,
            finished_at = dacapo.now(),
@@ -301,14 +369,16 @@ $$ language plpgsql;
 -- Spawn an execution.  When spawned from inside another execution
 -- (p_parent/p_key given) this is idempotent across replays: the child promise
 -- acts as the memo, so re-running the parent never double-spawns.
-create or replace function dacapo.spawn (
+drop function if exists dacapo.spawn (text, jsonb, text, jsonb, uuid, text, text);
+create function dacapo.spawn (
   p_function text,
   p_params jsonb default null,
   p_queue text default 'default',
   p_opts jsonb default '{}',
   p_parent uuid default null,
   p_key text default null,
-  p_label text default null
+  p_label text default null,
+  p_worker text default null
 ) returns table (execution_id uuid, created boolean) as $$
 declare
   v_existing uuid;
@@ -316,7 +386,12 @@ declare
   v_root uuid;
   v_delay double precision := coalesce((p_opts ->> 'delay_s')::double precision, 0);
   v_idempotency_key text := p_opts ->> 'idempotency_key';
+  v_strategy jsonb := coalesce(p_opts -> 'retry_strategy',
+                               '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 300}'::jsonb);
 begin
+  -- Validate the retry strategy now, not at first failure: an invalid one
+  -- discovered inside the claim sweep would poison queue maintenance.
+  perform dacapo._backoff(v_strategy, 1);
   -- Top-level idempotent spawn: at-most-one execution per (queue, key).
   -- Race-safe via insert-on-conflict + reread, absurd-style; child spawns
   -- are already deduplicated by the parent's promise key instead.
@@ -326,8 +401,7 @@ begin
     values (
       p_queue, p_function, p_params,
       coalesce((p_opts ->> 'max_attempts')::int, 5),
-      coalesce(p_opts -> 'retry_strategy',
-               '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 300}'::jsonb),
+      v_strategy,
       dacapo.now() + make_interval(secs => v_delay),
       v_idempotency_key
     )
@@ -356,6 +430,10 @@ begin
     if p_key is null then
       raise exception 'spawn from a parent execution requires a promise key';
     end if;
+    -- Only the worker driving the parent may spawn under it.  This both
+    -- rejects zombies and serializes concurrent replays, so the
+    -- check-then-insert below cannot race itself into orphan children.
+    perform dacapo._assert_owner(p_parent, p_worker);
     select p.child_execution_id into v_existing
       from dacapo.promises p
      where p.execution_id = p_parent and p.key = p_key;
@@ -375,8 +453,7 @@ begin
     p_parent,
     v_root,  -- fixed up below for roots
     coalesce((p_opts ->> 'max_attempts')::int, 5),
-    coalesce(p_opts -> 'retry_strategy',
-             '{"kind": "exponential", "base_s": 1, "factor": 2, "max_s": 300}'::jsonb),
+    v_strategy,
     dacapo.now() + make_interval(secs => v_delay)
   )
   returning id into v_id;
@@ -414,6 +491,13 @@ declare
   v_woken uuid[];
   v_crashed record;
 begin
+  if p_claim_seconds is null or p_claim_seconds <= 0 then
+    -- A non-positive lease would make the claim instantly sweepable while
+    -- the worker runs on believing it owns the execution.
+    raise exception 'claim lease must be positive, got %', p_claim_seconds
+      using errcode = 'DC003';
+  end if;
+
   -- Sweeps are scoped to this queue (another queue's timers are its own
   -- workers' business), bounded, and SKIP LOCKED so concurrent claimers
   -- don't serialize on the same due rows.  Anything left over is picked up
@@ -528,6 +612,7 @@ create or replace function dacapo.record_run (
 declare
   v_value jsonb;
 begin
+  perform dacapo._assert_owner(p_execution, p_worker);
   insert into dacapo.promises (execution_id, key, label, kind, status, value, settled_at)
   values (p_execution, p_key, p_label, 'run', 'resolved', p_value, dacapo.now())
   on conflict (execution_id, key) do nothing;
@@ -546,13 +631,16 @@ end;
 $$ language plpgsql;
 
 -- Create (or fetch) a sleep-timer promise.
-create or replace function dacapo.create_sleep (
+drop function if exists dacapo.create_sleep (uuid, text, text, double precision);
+create function dacapo.create_sleep (
   p_execution uuid,
+  p_worker text,
   p_key text,
   p_label text,
   p_seconds double precision
 ) returns table (status text, value jsonb, error jsonb) as $$
 begin
+  perform dacapo._assert_owner(p_execution, p_worker);
   insert into dacapo.promises (execution_id, key, label, kind, wake_at)
   values (p_execution, p_key, p_label, 'sleep', dacapo.now() + make_interval(secs => p_seconds))
   on conflict (execution_id, key) do nothing;
@@ -566,8 +654,10 @@ $$ language plpgsql;
 -- Create (or fetch) an event-wait promise.  If a matching event was already
 -- emitted, the promise is born resolved -- this is what makes event waits
 -- race-free: emit-then-await and await-then-emit both work.
-create or replace function dacapo.create_event_wait (
+drop function if exists dacapo.create_event_wait (uuid, text, text, text, double precision);
+create function dacapo.create_event_wait (
   p_execution uuid,
+  p_worker text,
   p_key text,
   p_label text,
   p_event_name text,
@@ -578,6 +668,14 @@ declare
   v_cached record;
 begin
   select queue into v_queue from dacapo.executions where id = p_execution;
+
+  -- Serialize against emit_event on this (queue, event name).  Without a
+  -- shared lock, an emit landing between our cache read and our promise
+  -- insert sees no waiter while we see no event: the wakeup is lost and an
+  -- untimed wait hangs forever (absurd's event race, commit bcde0df / #61).
+  perform pg_advisory_xact_lock(
+    hashtextextended('dacapo:event:' || v_queue || ':' || p_event_name, 0));
+  perform dacapo._assert_owner(p_execution, p_worker);
 
   select ev.payload into v_cached
     from dacapo.events ev
@@ -663,10 +761,11 @@ create or replace function dacapo.complete (
   p_result jsonb
 ) returns void as $$
 begin
+  -- claimed_by survives on terminal rows as the forensic record of which
+  -- worker finished the execution.
   update dacapo.executions
      set status = 'completed',
          result = p_result,
-         claimed_by = null,
          claim_expires_at = null,
          finished_at = dacapo.now(),
          updated_at = dacapo.now()
@@ -715,6 +814,9 @@ create or replace function dacapo.emit_event (
 declare
   v_owners uuid[];
 begin
+  -- Counterpart of the lock in create_event_wait: see the comment there.
+  perform pg_advisory_xact_lock(
+    hashtextextended('dacapo:event:' || p_queue || ':' || p_name, 0));
   insert into dacapo.events (queue, name, payload) values (p_queue, p_name, p_payload);
 
   with woken as (
@@ -807,12 +909,34 @@ returns table (
 $$ language sql stable;
 
 -- Delete finished execution trees and stale events older than the TTL.
-create or replace function dacapo.cleanup (p_ttl interval) returns void as $$
+-- Bounded per call (absurd bounds cleanup for the same reason it bounds the
+-- claim sweep), and a tree is only eligible once every descendant is
+-- terminal: a completed parent may have fire-and-forget children still
+-- running, and the parent_id cascade would otherwise delete live work.
+drop function if exists dacapo.cleanup (interval);
+create function dacapo.cleanup (p_ttl interval, p_limit int default 1000) returns void as $$
 begin
-  delete from dacapo.executions
-   where status in ('completed', 'failed', 'cancelled')
-     and parent_id is null
-     and finished_at < dacapo.now() - p_ttl;
-  delete from dacapo.events where created_at < dacapo.now() - p_ttl;
+  delete from dacapo.executions e
+   where e.id in (
+     select r.id
+       from dacapo.executions r
+      where r.status in ('completed', 'failed', 'cancelled')
+        and r.parent_id is null
+        and r.finished_at < dacapo.now() - p_ttl
+        and not exists (
+          select 1 from dacapo.executions d
+           where d.root_id = r.id
+             and d.status not in ('completed', 'failed', 'cancelled')
+        )
+      order by r.finished_at
+      limit p_limit
+   );
+  delete from dacapo.events e
+   where e.id in (
+     select ev.id from dacapo.events ev
+      where ev.created_at < dacapo.now() - p_ttl
+      order by ev.created_at
+      limit p_limit
+   );
 end;
 $$ language plpgsql;

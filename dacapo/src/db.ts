@@ -49,6 +49,15 @@ function normalizeSpawnOptions(options: SpawnOptions): Record<string, unknown> {
   return opts;
 }
 
+/**
+ * True when an error is Postgres sqlstate DC001: the calling worker no
+ * longer holds the claim on the execution (a zombie detecting its own
+ * demise).  The driver maps this to a quiet "lost" outcome.
+ */
+export function isClaimLost(err: unknown): boolean {
+  return (err as { code?: unknown })?.code === "DC001";
+}
+
 /** Thin, typed wrapper over the dacapo.* stored functions. */
 export class Db {
   private readonly client: Queryable;
@@ -62,10 +71,15 @@ export class Db {
     params: unknown,
     queue: string,
     options: SpawnOptions = {},
-    parent?: { executionId: string; key: string; label: string },
+    parent?: {
+      executionId: string;
+      key: string;
+      label: string;
+      worker: string;
+    },
   ): Promise<{ executionId: string; created: boolean }> {
     const { rows } = await this.client.query(
-      `select execution_id, created from dacapo.spawn($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7)`,
+      `select execution_id, created from dacapo.spawn($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8)`,
       [
         functionName,
         toJson(params),
@@ -74,6 +88,7 @@ export class Db {
         parent?.executionId ?? null,
         parent?.key ?? null,
         parent?.label ?? null,
+        parent?.worker ?? null,
       ],
     );
     return { executionId: rows[0].execution_id, created: rows[0].created };
@@ -159,19 +174,21 @@ export class Db {
 
   async createSleep(
     executionId: string,
+    workerId: string,
     key: string,
     label: string,
     seconds: number,
   ): Promise<{ status: PromiseStatus }> {
     const { rows } = await this.client.query(
-      `select status from dacapo.create_sleep($1, $2, $3, $4)`,
-      [executionId, key, label, seconds],
+      `select status from dacapo.create_sleep($1, $2, $3, $4, $5)`,
+      [executionId, workerId, key, label, seconds],
     );
     return { status: rows[0].status };
   }
 
   async createEventWait(
     executionId: string,
+    workerId: string,
     key: string,
     label: string,
     eventName: string,
@@ -182,8 +199,8 @@ export class Db {
     error: ErrorPayload | null;
   }> {
     const { rows } = await this.client.query(
-      `select status, value, error from dacapo.create_event_wait($1, $2, $3, $4, $5)`,
-      [executionId, key, label, eventName, timeoutSeconds],
+      `select status, value, error from dacapo.create_event_wait($1, $2, $3, $4, $5, $6)`,
+      [executionId, workerId, key, label, eventName, timeoutSeconds],
     );
     return {
       status: rows[0].status,

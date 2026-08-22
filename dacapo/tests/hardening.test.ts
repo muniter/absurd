@@ -82,7 +82,7 @@ test("claiming one queue does not fire another queue's timers", async () => {
   const executionId = spawned[0].execution_id;
   await pool.query("select * from dacapo.claim('queue-b', 'w1', 30, 1)");
   await pool.query(
-    "select * from dacapo.create_sleep($1, 's1', '$sleep', 60)",
+    "select * from dacapo.create_sleep($1, 'w1', 's1', '$sleep', 60)",
     [executionId],
   );
   await pool.query("select dacapo.suspend($1, 'w1', array['s1'])", [

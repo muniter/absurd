@@ -2,7 +2,7 @@ import * as os from "node:os";
 
 import type { Db } from "./db.ts";
 import { driveOnce, type DriveOutcome } from "./driver.ts";
-import type { RegisteredTask } from "./types.ts";
+import { serializeError, type RegisteredTask } from "./types.ts";
 
 export interface WorkerOptions {
   queue?: string;
@@ -111,7 +111,21 @@ export class Worker {
       }
       return outcome;
     } catch (err) {
+      // An error that escapes the driver (infrastructure failure, redrive
+      // exhaustion) must not strand the execution as "running" with a live
+      // claim -- that would cost a full lease timeout to recover.  Record a
+      // failed attempt; if our claim is already gone this is a guarded no-op.
       this.onError(err);
+      try {
+        await this.db.failAttempt(
+          execution.executionId,
+          this.workerId,
+          serializeError(err),
+          true,
+        );
+      } catch {
+        /* claim already lost; the sweep will recover it */
+      }
       return undefined;
     }
   }

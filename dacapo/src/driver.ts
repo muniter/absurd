@@ -1,5 +1,10 @@
 import { Ctx } from "./context.ts";
-import type { ClaimedExecution, Db, PromiseRow } from "./db.ts";
+import {
+  isClaimLost,
+  type ClaimedExecution,
+  type Db,
+  type PromiseRow,
+} from "./db.ts";
 import {
   ChildFailedError,
   DeterminismViolationError,
@@ -109,24 +114,26 @@ export async function driveOnce(
   const ctx = new Ctx(executionId, claimed.attempt, queue);
   const gen = registered.handler(claimed.params as never, ctx);
 
+  // Heartbeat for the entire drive, not just individual run steps: replay,
+  // history loads, and generator-body work between yields all keep the
+  // claim alive (absurd's lesson: checkpoint-only lease extension starves).
   const heartbeatMs = Math.max((claimSeconds * 1000) / 2, 500);
-  const withHeartbeat = async <T>(fn: () => T | Promise<T>): Promise<T> => {
-    const timer = setInterval(() => {
-      void db.extendClaim(executionId, workerId, claimSeconds).catch(() => {});
-    }, heartbeatMs);
-    timer.unref?.();
-    try {
-      return await fn();
-    } finally {
-      clearInterval(timer);
-    }
-  };
+  const heartbeat = setInterval(() => {
+    void db.extendClaim(executionId, workerId, claimSeconds).catch(() => {});
+  }, heartbeatMs);
+  heartbeat.unref?.();
 
   let resume: Resume = { type: "next", value: undefined };
 
   try {
     return await driveLoop();
   } catch (err) {
+    // The worker lost its claim mid-drive (detected via a DC001 ownership
+    // rejection from any history write): abandon quietly, another worker
+    // owns the execution now.
+    if (isClaimLost(err)) {
+      return { type: "lost" };
+    }
     // Driver-detected divergence (as opposed to one thrown into the
     // generator): fail the attempt permanently rather than crash the worker.
     if (err instanceof DeterminismViolationError) {
@@ -150,6 +157,8 @@ export async function driveOnce(
       }
     }
     throw err; // infrastructure errors (e.g. lost DB) bubble to the worker
+  } finally {
+    clearInterval(heartbeat);
   }
 
   async function driveLoop(): Promise<DriveOutcome> {
@@ -205,7 +214,7 @@ export async function driveOnce(
           }
           let value: unknown;
           try {
-            value = await withHeartbeat(effect.fn);
+            value = await effect.fn();
           } catch (err) {
             const retryable = classifyRetryable(err, null);
             const payload = serializeError(err);
@@ -254,6 +263,7 @@ export async function driveOnce(
           if (recorded === undefined) {
             const created = await db.createSleep(
               executionId,
+              workerId,
               key,
               effect.label,
               effect.seconds,
@@ -282,6 +292,7 @@ export async function driveOnce(
           if (recorded === undefined) {
             const created = await db.createEventWait(
               executionId,
+              workerId,
               key,
               effect.label,
               effect.eventName,
@@ -321,7 +332,7 @@ export async function driveOnce(
               effect.params,
               effect.options.queue ?? queue,
               effect.options,
-              { executionId, key, label: effect.label },
+              { executionId, key, label: effect.label, worker: workerId },
             );
             childExecutionId = spawned.executionId;
             history.set(key, {

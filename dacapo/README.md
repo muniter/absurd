@@ -191,11 +191,21 @@ The suite covers memoization across suspension, replay determinism, the
 determinism guard, same-queue parent/child, fan-out with `ctx.all`, child
 failure propagation (caught and uncaught), event caching/broadcast/timeouts,
 retry backoff and `maxAttempts`, non-retryable errors, and crash recovery
-through claim expiry. A hardening suite adds the sharp edges found by
-adversarial review and by mining absurd's own bug history: zombie-worker
-ownership guards, tree cleanup, queue-scoped bounded sweeps, backoff
-overflow saturation, idempotent spawn races, two-worker claim races, and
-worker head-of-line blocking.
+through claim expiry. Worker tests use absurd's EventEmitter-gate pattern
+(handlers rendezvous on `once(gate, "release")` instead of sleeping), which
+pins the concurrency cap, wake-on-free claiming, and graceful drain.
+
+Two further suites encode the sharp edges found by adversarial review and by
+mining absurd's commit history for bugs it already paid for — each test cites
+the absurd commit it descends from: the await/emit lost-wakeup race
+(serialized via per-event advisory locks; absurd `bcde0df`), zombie workers
+writing checkpoints or spawning children into stolen executions (ownership
+guards raising sqlstate `DC001`; absurd's `AB002`), retry-strategy validation
+at spawn plus a one-day hard cap and a poison-proof claim sweep (absurd
+`866480d`), backoff overflow saturation, bounded subtree-aware cleanup,
+idempotent spawn races, two-worker claim races, worker head-of-line blocking,
+and driver-escaping errors failing the attempt instead of stranding a live
+claim (absurd `4aec33e`).
 
 ## Status and non-goals (for now)
 
@@ -214,3 +224,8 @@ the order they'd matter:
   absurd has been accumulating.
 - Serialization is `JSON.stringify`, with all the absurd-inherited caveats
   (`undefined` → `null`, `Date` → string, no `Map`/`Set`/`BigInt`).
+- Event semantics are "retained message": awaiting a name resolves with the
+  most recently emitted payload (or the next one). Retained events expire
+  with `cleanup`'s TTL, so an await registered after that sees only future
+  emits. absurd instead chose immutable first-write-wins events; both are
+  coherent, but code migrating between the two should mind the difference.

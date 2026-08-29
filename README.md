@@ -52,6 +52,7 @@ See the [quickstart guide](https://earendil-works.github.io/absurd/quickstart/) 
 Currently SDKs exist for the following languages:
 
 * [TypeScript](sdks/typescript) (and JavaScript)
+* [TypeScript with generators](sdks/typescript-generator) *(experimental)*
 * [Python](sdks/python)
 * [Go](sdks/go/absurd) *(experimental bootstrap)*
 

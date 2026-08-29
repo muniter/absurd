@@ -3,6 +3,7 @@
 Absurd currently has first-party SDKs for:
 
 - **[TypeScript](./typescript.md)** (also usable from JavaScript)
+- **[TypeScript (generators)](./typescript-generator.md)** *(experimental)*
 - **[Python](./python.md)**
 - **[Go](./go.md)** *(experimental)*
 

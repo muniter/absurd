@@ -39,6 +39,7 @@ nav = [
     {"SDKs" = [
         {"Overview" = "sdks/index.md"},
         {"TypeScript" = "sdks/typescript.md"},
+        {"TypeScript (generators)" = "sdks/typescript-generator.md"},
         {"Python" = "sdks/python.md"},
         {"Go" = "sdks/go.md"},
     ]},

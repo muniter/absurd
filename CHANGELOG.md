@@ -4,6 +4,8 @@ This contains the changes between releases.
 
 # Unreleased
 
+* Added an experimental generator based TypeScript SDK in `sdks/typescript-generator`.  Task bodies are generator functions that `yield*` effects, so suspension, cancellation and lost leases are reported as values instead of being thrown through user code as sentinel exceptions, event and task-result timeouts are part of the result type, and task bodies can be unit tested against an in-memory interpreter without Postgres.
+
 # 0.5.0
 
 * Added a Habitat tasks filter for terminal failures and defaulted the failed status view to hide failed attempts that were retried later.

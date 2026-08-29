@@ -1,8 +1,9 @@
-.PHONY: format check check-python test test-core test-typescript test-python test-go build-absurdctl build-absurdctl-pypi docs serve-docs
+.PHONY: format check check-python test test-core test-typescript test-typescript-generator test-python test-go build-absurdctl build-absurdctl-pypi docs serve-docs
 
 # Format all code
 format:
 	@cd sdks/typescript && npx prettier -w .
+	@cd sdks/typescript-generator && npx prettier -w .
 	@cd habitat/ui && npx prettier -w .
 	@uvx ruff format tests sdks/python
 	@gofmt -w habitat
@@ -36,7 +37,7 @@ check-python:
 	@cd sdks/python && uv run --all-groups --with ty ty check
 
 # Run all tests
-test: test-core test-typescript test-python test-go
+test: test-core test-typescript test-typescript-generator test-python test-go
 
 # Run core tests
 test-core:
@@ -47,6 +48,11 @@ test-core:
 test-typescript:
 	@echo "Running TypeScript SDK checks and tests"
 	@cd sdks/typescript && npm run type-check && npm run test
+
+# Run generator based TypeScript SDK checks and tests
+test-typescript-generator:
+	@echo "Running generator TypeScript SDK checks and tests"
+	@cd sdks/typescript-generator && npm run type-check && npm run test
 
 # Run Python SDK tests
 test-python:

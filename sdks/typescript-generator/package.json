@@ -1,0 +1,55 @@
+{
+  "name": "absurd-sdk-generator",
+  "version": "0.1.0",
+  "description": "Generator-based TypeScript SDK for Absurd - PostgreSQL-based durable task execution without exceptions for control flow",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/cjs/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json && tsc --project tsconfig.cjs.json && echo '{\"type\":\"commonjs\"}' > dist/cjs/package.json",
+    "type-check": "tsc --noEmit",
+    "prepare": "npm run build",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "test:unit": "node --test --test-concurrency=1 test/driver.test.ts test/simulate.test.ts",
+    "test:watch": "node --test --test-concurrency=1 --watch test/*.test.ts"
+  },
+  "keywords": [
+    "absurd",
+    "postgresql",
+    "queue",
+    "task",
+    "durable",
+    "workflow",
+    "generator",
+    "effects"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/earendil-works/absurd.git"
+  },
+  "author": "",
+  "license": "Apache-2.0",
+  "peerDependencies": {
+    "pg": "^8.0.0"
+  },
+  "devDependencies": {
+    "@testcontainers/postgresql": "^11.7.2",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
